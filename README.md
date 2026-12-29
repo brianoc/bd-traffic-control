@@ -39,6 +39,8 @@ The fuel and motion numbers are game abstractions, not a trajectory solver. Each
 
 A transfer from LOW to STATION or STATION to LOW costs 12 fuel; STATION to HIGH or HIGH to STATION costs 10. Docking costs 1 fuel and undocking costs 1 fuel; docking requires 2 aboard so the first is spent on the burn and the second is held as the undock reserve. Ships spawn with 48–70 fuel out of a 70-unit tank.
 
+Transfers keep the 2.4 second duration and the same net phase change as before, shaped as burn–coast–circularize: the ship leaves with a burn kick in the transfer direction, coasts while its drift eases toward the opposite arrival offset, then circularizes onto the destination lane. The map draws the transfer trail as a curved arc rather than a radial spoke.
+
 ## Files
 
 - `main.blood` holds the ship and lane model, simulation, scorekeeping, formatting, canvas painting, and UI.

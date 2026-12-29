@@ -14,6 +14,9 @@ pub const DOCK_WINDOW: f32 = 0.24
 pub const DOCK_COST: f32 = 1.0
 pub const UNDOCK_COST: f32 = 1.0
 pub const TRANSFER_TIME: f32 = 2.4
+/// Fraction of the lane-rate span added as a burn kick at departure and
+/// subtracted before circularizing at arrival.
+pub const TRANSFER_KICK: f32 = 0.25
 pub const SPAWN_MIN: f32 = 7.0
 pub const SPAWN_MAX: f32 = 13.0
 
@@ -74,6 +77,7 @@ pub struct Ship {
     pub transfer_to: Orbit
     pub transfer_t: f32
     pub transfer_dur: f32
+    pub transfer_angle0: f32
     pub port: u8
 }
 
@@ -179,20 +183,53 @@ pub fn transfer_cost(from: Orbit, to: Orbit) -> f32 {
     if pair_low { LOW_COST } else { HIGH_COST }
 }
 
+pub fn transfer_kick(from: Orbit, to: Orbit) -> f32 {
+    let span = std.f32.abs(orbit_rate(to) - orbit_rate(from))
+    let outward = orbit_radius(to) > orbit_radius(from)
+    if outward { span * TRANSFER_KICK } else { -span * TRANSFER_KICK }
+}
+
+/// Relative angular rate while coasting between lanes. The ship leaves with a
+/// burn kick in the transfer direction, eases toward the opposite arrival
+/// offset, and circularizes to the destination lane rate on completion.
+pub fn transfer_rel_rate(from: Orbit, to: Orbit, u: f32) -> f32 {
+    let x = std.f32.clamp(u, 0.0, 1.0)
+    let r0 = orbit_rate(from)
+    let r1 = orbit_rate(to)
+    r0 + (r1 - r0) * x + transfer_kick(from, to) * (1.0 - 2.0 * x)
+}
+
+/// Integral of `transfer_rel_rate` over a transfer of duration `dur`.
+pub fn transfer_phase_delta(from: Orbit, to: Orbit, dur: f32, u: f32) -> f32 {
+    let x = std.f32.clamp(u, 0.0, 1.0)
+    let r0 = orbit_rate(from)
+    let r1 = orbit_rate(to)
+    let kick = transfer_kick(from, to)
+    dur * (r0 * x + 0.5 * (r1 - r0) * x * x + kick * (x - x * x))
+}
+
+pub fn transfer_radius_at(from: Orbit, to: Orbit, u: f32) -> f32 {
+    let from_r = orbit_radius(from)
+    let to_r = orbit_radius(to)
+    from_r + (to_r - from_r) * smooth01(u)
+}
+
+pub fn transfer_rel_dv(from: Orbit, to: Orbit, u: f32) -> i64 {
+    let x = std.f32.clamp(u, 0.0, 1.0)
+    let a = orbit_rel_dv(from).to_f32()
+    let b = orbit_rel_dv(to).to_f32()
+    let outward = orbit_radius(to) > orbit_radius(from)
+    let span = std.f32.abs(b - a) * TRANSFER_KICK
+    let kick = if outward { span } else { -span }
+    (a + (b - a) * x + kick * (1.0 - 2.0 * x)).to_i64()
+}
+
 pub fn ship_orbit_radius(sh: Ship) -> f32 {
     match sh.mode {
         .Docked => orbit_radius(.Station)
         .Holding => orbit_radius(sh.orbit)
-        .Transfer => {
-            let from_r = orbit_radius(sh.transfer_from)
-            let to_r = orbit_radius(sh.transfer_to)
-            let k = smooth01(sh.transfer_t)
-            from_r + (to_r - from_r) * k
-        }
-        .Departing => {
-            let k = smooth01(sh.transfer_t)
-            orbit_radius(.Station) + (orbit_radius(.High) - orbit_radius(.Station)) * k
-        }
+        .Transfer => transfer_radius_at(sh.transfer_from, sh.transfer_to, sh.transfer_t)
+        .Departing => transfer_radius_at(.Station, .High, sh.transfer_t)
     }
 }
 
@@ -200,16 +237,8 @@ pub fn ship_rel_dv(sh: Ship) -> i64 {
     match sh.mode {
         .Docked => 0
         .Holding => orbit_rel_dv(sh.orbit)
-        .Transfer => {
-            let a = orbit_rel_dv(sh.transfer_from).to_f32()
-            let b = orbit_rel_dv(sh.transfer_to).to_f32()
-            (a + (b - a) * smooth01(sh.transfer_t)).to_i64()
-        }
-        .Departing => {
-            let a = orbit_rel_dv(.Station).to_f32()
-            let b = orbit_rel_dv(.High).to_f32()
-            (a + (b - a) * smooth01(sh.transfer_t)).to_i64()
-        }
+        .Transfer => transfer_rel_dv(sh.transfer_from, sh.transfer_to, sh.transfer_t)
+        .Departing => transfer_rel_dv(.Station, .High, sh.transfer_t)
     }
 }
 
@@ -286,6 +315,7 @@ pub fn add_ship(mut s: State, kind: ShipKind, orbit: Orbit, phase: f32, fuel: f3
         transfer_to: orbit
         transfer_t: 0.0
         transfer_dur: TRANSFER_TIME
+        transfer_angle0: 0.0
         port: 0u8
     })
     id
@@ -372,12 +402,14 @@ pub fn order_raise(mut s: State, i: u64) {
     let to = raise_target(from) ?? .Station
     let cost = transfer_cost(from, to)
     let cost_i = cost.to_i64()
+    let angle0 = wrap_angle(station_angle(s) + s.ships[i].phase)
     s.ships[i].fuel -= cost
     s.ships[i].mode = .Transfer
     s.ships[i].transfer_from = from
     s.ships[i].transfer_to = to
     s.ships[i].transfer_t = 0.0
     s.ships[i].transfer_dur = TRANSFER_TIME
+    s.ships[i].transfer_angle0 = angle0
     push_log(mut s, "BURN: $name ${orbit_name(from)} > ${orbit_name(to)}  -$cost_i fuel")
 }
 
@@ -391,12 +423,14 @@ pub fn order_lower(mut s: State, i: u64) {
     let to = lower_target(from) ?? .Station
     let cost = transfer_cost(from, to)
     let cost_i = cost.to_i64()
+    let angle0 = wrap_angle(station_angle(s) + s.ships[i].phase)
     s.ships[i].fuel -= cost
     s.ships[i].mode = .Transfer
     s.ships[i].transfer_from = from
     s.ships[i].transfer_to = to
     s.ships[i].transfer_t = 0.0
     s.ships[i].transfer_dur = TRANSFER_TIME
+    s.ships[i].transfer_angle0 = angle0
     push_log(mut s, "BURN: $name ${orbit_name(from)} > ${orbit_name(to)}  -$cost_i fuel")
 }
 
@@ -424,6 +458,7 @@ pub fn order_undock(mut s: State, i: u64) {
         push_log(mut s, "HOLD: $name cannot undock")
         return
     }
+    let angle0 = wrap_angle(station_angle(s) + s.ships[i].phase)
     s.ships[i].fuel -= UNDOCK_COST
     s.ships[i].mode = .Departing
     s.ships[i].port = 0u8
@@ -432,6 +467,7 @@ pub fn order_undock(mut s: State, i: u64) {
     s.ships[i].transfer_to = .High
     s.ships[i].transfer_t = 0.0
     s.ships[i].transfer_dur = TRANSFER_TIME
+    s.ships[i].transfer_angle0 = angle0
     push_log(mut s, "UNDOCK: $name released to HIGH")
 }
 
@@ -481,16 +517,15 @@ pub fn advance(mut s: State, dt: f32) {
         let dur = s.ships[mut_i].transfer_dur
         let t0 = s.ships[mut_i].transfer_t
         let t1 = std.f32.min(1.0, t0 + dt / dur)
-        let mid = (t0 + t1) * 0.5
         let (from, to) = if mode == .Departing {
             (Orbit.Station, Orbit.High)
         } else {
             (s.ships[mut_i].transfer_from, s.ships[mut_i].transfer_to)
         }
-        let rate0 = orbit_rate(from)
-        let rate1 = orbit_rate(to)
-        let rate = rate0 + (rate1 - rate0) * mid
-        s.ships[mut_i].phase = wrap_angle(s.ships[mut_i].phase + rate * dt)
+        let rate0 = transfer_rel_rate(from, to, t0)
+        let rate1 = transfer_rel_rate(from, to, t1)
+        let elapsed = (t1 - t0) * dur
+        s.ships[mut_i].phase = wrap_angle(s.ships[mut_i].phase + (rate0 + rate1) * 0.5 * elapsed)
         s.ships[mut_i].transfer_t = t1
 
         if t1 >= 1.0 {
@@ -714,6 +749,13 @@ pub fn ship_screen_point(g: MapGeom, sa: f32, sh: Ship) -> ui.canvas.Pt {
     map_xy(g, ship_orbit_radius(sh), wrap_angle(sa + sh.phase))
 }
 
+pub fn transfer_trail_point(g: MapGeom, sh: Ship, u: f32) -> ui.canvas.Pt {
+    let x = std.f32.clamp(u, 0.0, 1.0)
+    let angle = sh.transfer_angle0 + STATION_RATE * sh.transfer_dur * x +
+        transfer_phase_delta(sh.transfer_from, sh.transfer_to, sh.transfer_dur, x)
+    map_xy(g, transfer_radius_at(sh.transfer_from, sh.transfer_to, x), angle)
+}
+
 pub fn pick_ship(s: State, x: f32, y: f32) -> u64 {
     let g = map_geom(MAP_W, MAP_H)
     let sa = station_angle(s)
@@ -829,7 +871,9 @@ pub fn paint_map(s: State, view_w: f32, view_h: f32, mut c: ui.canvas.Ctx) {
         c.line(p0, p1, tick)
     }
     let gate = ui.canvas.StrokeStyle { width: 5.0, ink: ui.Color.srgb(232u8, 178u8, 84u8, 0.88), caps: ui.CAP_ROUND }
-    c.arc(center, r_station, sa - DOCK_WINDOW, sa + DOCK_WINDOW, gate)
+    // Canvas arcs use screen-space angles (y down); negate map angles so the
+    // gate rides with the station and spans the capture window ticks.
+    c.arc(center, r_station, -(sa + DOCK_WINDOW), -(sa - DOCK_WINDOW), gate)
     let gate_mark = ui.canvas.StrokeStyle { width: 1.5, ink: col_amber(), caps: 0u32 }
     for k in 0..2u64 {
         let a = if k == 0u64 { sa - DOCK_WINDOW } else { sa + DOCK_WINDOW }
@@ -870,11 +914,17 @@ pub fn paint_map(s: State, view_w: f32, view_h: f32, mut c: ui.canvas.Ctx) {
     for i in 0..s.ships.len() {
         let sh = s.ships[i]
         if sh.mode == .Transfer || sh.mode == .Departing {
-            let origin_from: Orbit = if sh.mode == .Departing { Orbit.Station } else { sh.transfer_from }
-            let angle = wrap_angle(sa + sh.phase)
-            let a = map_xy(g, orbit_radius(origin_from), angle)
-            let b = map_xy(g, ship_orbit_radius(sh), angle)
-            c.line(a, b, trail)
+            if sh.transfer_t > 0.001 {
+                let segs = 6u64
+                let end = ship_screen_point(g, sa, sh)
+                for k in 0..segs {
+                    let u0 = sh.transfer_t * k.to_f32() / segs.to_f32()
+                    let u1 = sh.transfer_t * (k + 1u64).to_f32() / segs.to_f32()
+                    let a = transfer_trail_point(g, sh, u0)
+                    let b = if k + 1u64 == segs { end } else { transfer_trail_point(g, sh, u1) }
+                    c.line(a, b, trail)
+                }
+            }
         }
     }
     for i in 0..s.ships.len() {

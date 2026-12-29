@@ -95,6 +95,19 @@ test "lowering from high reaches the station faster than it left it" {
     assert can_dock(s, 0u64)
 }
 
+test "transfers kick at the burns and keep the same net phase" {
+    assert transfer_rel_rate(.Low, .Station, 0.0) > orbit_rate(.Low)
+    assert transfer_rel_rate(.Low, .Station, 1.0) < orbit_rate(.Station)
+    assert transfer_rel_rate(.Station, .High, 0.0) > orbit_rate(.Station)
+    assert transfer_rel_rate(.Station, .High, 1.0) < orbit_rate(.High)
+    assert transfer_rel_rate(.High, .Station, 0.0) < orbit_rate(.High)
+    assert transfer_rel_rate(.High, .Station, 1.0) > orbit_rate(.Station)
+    let low_pair = (orbit_rate(.Low) + orbit_rate(.Station)) * 0.5 * TRANSFER_TIME
+    assert near(transfer_phase_delta(.Low, .Station, TRANSFER_TIME, 1.0), low_pair, 0.0001)
+    let high_pair = (orbit_rate(.High) + orbit_rate(.Station)) * 0.5 * TRANSFER_TIME
+    assert near(transfer_phase_delta(.High, .Station, TRANSFER_TIME, 1.0), high_pair, 0.0001)
+}
+
 test "a ship cannot burn without the fuel for the transfer" {
     let s = solo(.Surface, .Low, 0.0, 5.0)
     assert !can_raise(s, 0u64)

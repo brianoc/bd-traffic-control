@@ -10,7 +10,7 @@ BD Traffic Control is a working Blood prototype of an orbital traffic-control ga
 - a **Wasm/browser build** using `pkg/ui.web`, served tailnet-only on osprey;
 - a playable single open-ended shift with two traffic streams, three staging lanes, two docking ports, fuel costs, timing-based capture, departures, scrubbing, scoring, and pause/resume;
 - an original procedural pixel-art interface drawn with `ui.canvas` and styled `ui` panels;
-- 14 passing tests, including domain rules and a headless UI build smoke test.
+- 15 passing tests, including domain rules and a headless UI build smoke test.
 
 ## What works
 
@@ -26,7 +26,7 @@ BD Traffic Control is a working Blood prototype of an orbital traffic-control ga
   - station absolute map rate: `0.30` rad/s; every lane is prograde;
   - relative velocities: `+160`, `0`, `-180` m/s;
   - fuel cost: 12 for LOW↔STATION, 10 for STATION↔HIGH.
-- **Transfers**: `RAISE`/`LOWER` on adjacent lanes; 2.4 s animated transfer; fuel spent immediately.
+- **Transfers**: `RAISE`/`LOWER` on adjacent lanes; 2.4 s burn–coast–circularize transfer (departure kick, easing coast, arrival circularization) with the same net phase change as a linear blend; fuel spent immediately.
 - **Docking**:
   - requires holding on STATION, an angular error within ±0.24 rad of the station, a free port, and at least 2 fuel (1 spent + 1 undock reserve);
   - consumes 1 fuel, occupies port A or B, scores +100;
@@ -52,7 +52,7 @@ The board is intentionally open-ended; there is no shift end, win/lose condition
   - station icon and capture gate rotate with `STATION_RATE`;
   - port sockets and docked ships rotate with the station;
   - all ships orbit counterclockwise;
-  - transfer trails connect the origin lane radius to the current radius at the ship's prograde angle.
+  - transfer trails are six-segment curved arcs following the ship's burn–coast–circularize path from the origin lane.
 - Canvas usage is about 83 strokes and up to 14 ship triangles on the map, within the 256/128 limits.
 - No tutorial paragraphs, action-hint line, map-instruction line, or orbit key row; only controls, readings, and event feedback.
 - Palette and typographic details are in [DESIGN.md](DESIGN.md).
@@ -71,7 +71,7 @@ The board is intentionally open-ended; there is no shift end, win/lose condition
 ```text
 bd-traffic-control/
   main.blood                  # model, simulation, UI, canvas map, desktop main()
-  main_tests.blood            # 14 tests
+  main_tests.blood            # 15 tests
   package.blood               # bd_traffic_control, depends on ui
   workspace.blood             # members: ".", "web"
   package.lock                # pinned Blood first-party packages
@@ -138,7 +138,7 @@ bd-traffic-control/
 
 ## Tests
 
-`main_tests.blood` covers 14 cases:
+`main_tests.blood` covers 15 cases:
 
 1. Seeded shift starts quiet with three strips.
 2. Lane relative drift and relative velocity signs.
@@ -146,14 +146,15 @@ bd-traffic-control/
 4. Holding drift in the station frame.
 5. Timing a LOW→STATION raise into the capture window.
 6. HIGH→STATION lowering timing.
-7. Insufficient-fuel refusal and log message.
-8. Docking requirements (station orbit, window, port, reserve).
-9. Two-port fill, port release, undock departure and scoring.
-10. Scrubbing and selection cleanup.
-11. Spawn cap and mixed-direction traffic.
-12. Clock and fuel-bar formatting.
-13. Prograde inertial rates and station angle.
-14. Headless build of title card and live board.
+7. Transfer burn kicks and preserved net phase.
+8. Insufficient-fuel refusal and log message.
+9. Docking requirements (station orbit, window, port, reserve).
+10. Two-port fill, port release, undock departure and scoring.
+11. Scrubbing and selection cleanup.
+12. Spawn cap and mixed-direction traffic.
+13. Clock and fuel-bar formatting.
+14. Prograde inertial rates and station angle.
+15. Headless build of title card and live board.
 
 ## Build and run
 
