@@ -2,6 +2,11 @@
 
 A small orbital traffic-control game written in Blood with the native `ui` package, with a desktop build and a browser build over `ui.web`. It is a retro-futurist mission-control board: pixel-drawn planet, staging lanes and station, a live stack of traffic strips, and a sepia-and-phosphor palette inspired by old bureaucratic terminals.
 
+## Docs
+
+- [docs/DESIGN.md](docs/DESIGN.md) — design pillars, fantasy, core loop, orbital model, teaching approach, art direction, roadmap, and open questions.
+- [docs/STATUS.md](docs/STATUS.md) — what is implemented right now, source map, test coverage, build/web deployment details, and known limitations.
+
 The station sits in an equatorial orbit with two docking ports. Traffic arrives from two directions:
 
 - **Surface lift traffic** enters the low staging orbit and must climb to the station.
@@ -17,7 +22,7 @@ The opening card has one button, **OPEN SHIFT**. The board then runs live until 
 
 - Click a ship on the map or a row in **TRAFFIC STRIPS** to select it.
 - **RAISE** moves a ship one lane outward; **LOWER** moves it one lane inward. Each burn costs fuel and takes 2.4 seconds.
-- **DOCK** is available on the station orbit while the ship is inside the amber capture window at angle zero and a port is free.
+- **DOCK** is available on the station orbit while the ship is inside the amber capture window riding with the station and a port is free.
 - **UNDOCK** releases a berthed ship, frees its port, and sends it outbound through high orbit. It clears the sector when the departure burn completes.
 - **SCRUB** returns a holding ship to parking for a small score penalty.
 - **PAUSE / RESUME** stops or restarts the simulation. Planned commands still work while paused.
@@ -37,9 +42,10 @@ A transfer from LOW to STATION or STATION to LOW costs 12 fuel; STATION to HIGH 
 ## Files
 
 - `main.blood` holds the ship and lane model, simulation, scorekeeping, formatting, canvas painting, and UI.
-- `main_tests.blood` covers lane drift, transfer timing, docking and port capacity, departures, scrubbing, spawning, formatting, and a headless draw of both the title card and live board.
+- `main_tests.blood` covers lane drift, prograde inertial rates, transfer timing, docking and port capacity, departures, scrubbing, spawning, formatting, and a headless draw of both the title card and live board.
 - `package.blood` declares the `bd_traffic_control` package and its `ui` dependency.
 - `workspace.blood` groups the root desktop package with the `web` Wasm package.
+- `docs/DESIGN.md`, `docs/STATUS.md` — design and implementation docs.
 - `web/main.blood` binds the game to `ui.web.Surface` for the browser.
 - `web/build_web.sh` builds `web/dist/surface.wasm` and stages Blood's browser host, patched `host.js`, `ui.wgsl`, icons and shell.
 - `web/index.html`, `web/app.js`, `web/manifest.webmanifest` provide the landscape fullscreen shell; the 1200×780 board is CSS-scaled to fit the viewport and portrait phones get a rotate prompt.
@@ -82,6 +88,8 @@ The look is original pixel-art UI in a Lucas Pope-ish register: flat dark panels
 
 - Add a real shift end and debrief.
 - Give each ship a small purpose or cargo class and vary priority or fuel.
-- Add keyboard shortcuts and a selected-ship hover hit target on the map.
+- Add keyboard shortcuts and a more forgiving touch hit target on the map.
+- Move from mostly open-ended traffic to scenario-driven onboarding without bringing back tutorial paragraphs.
 - Separate simulation and rendering files if the UI grows.
-- Add an optional 3D or side-elevation view later without changing the lane model.
+
+See [docs/DESIGN.md](docs/DESIGN.md) for the fuller roadmap and open design questions.

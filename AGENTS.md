@@ -1,6 +1,6 @@
 # bd-traffic-control agent notes
 
-This is a Blood workspace (`workspace.blood`, members `.` and `web`). Read `README.md` first. The root package `bd_traffic_control` holds the game model, canvas art, desktop UI and tests. `web/` builds `bd_traffic_web` as a Wasm cdylib for the browser host.
+This is a Blood workspace (`workspace.blood`, members `.` and `web`). Read `README.md` first, then `docs/STATUS.md` for the current implementation and `docs/DESIGN.md` before changing game rules or product direction. The root package `bd_traffic_control` holds the game model, canvas art, desktop UI and tests. `web/` builds `bd_traffic_web` as a Wasm cdylib for the browser host.
 
 ## Working agreement
 
@@ -8,9 +8,9 @@ This is a Blood workspace (`workspace.blood`, members `.` and `web`). Read `READ
 - Follow the Blood skill: no `let mut`, no trailing semicolons, brace closures, `.Some(x)` / `.None`, `pub` on exported items, `provide` for host effects.
 - Inner loop: edit, then `blood test`. Finish with `blood check`, `blood lint`, and `blood build bd_traffic.main -o bd-traffic-control`.
 - After any game or UI change, also run `web/build_web.sh`; the tailnet build at <https://osprey.gibbon-skink.ts.net:8446/> serves `web/dist` and is not rebuilt by `blood build`.
-- Keep `README.md` current when controls, scoring, lane constants, build steps, or web hosting change.
+- Keep `README.md`, `docs/STATUS.md`, and `docs/DESIGN.md` current when controls, scoring, lane constants, build steps, web hosting, or product direction change. Do not turn docs into a changelog; describe current state and intent.
 - Art is original procedural pixel art. Keep the flat palette, sharp panels, monospaced uppercase labels, and raster planet. The only raster assets are the generated PWA icons under `web/`.
-- Keep `ui.canvas` limits in mind (256 strokes, 128 triangles per canvas). `paint_map` currently uses about 84 strokes; check the headless renderer output if adding many more.
+- Keep `ui.canvas` limits in mind (256 strokes, 128 triangles per canvas). `paint_map` currently uses about 83 strokes; check the headless renderer output if adding many more.
 
 ## Current shape
 
@@ -21,7 +21,7 @@ This is a Blood workspace (`workspace.blood`, members `.` and `web`). Read `READ
 - The simulation stores station-relative phase; the map renders the inertial prograde frame using `station_angle(s)` and rotates the station icon and capture gate around the ring. All lanes have positive absolute rate (`STATION_RATE + orbit_rate`). Keep that property if lane constants change.
 - `paint_map` and `ship_screen_point` share `map_geom`; if map dimensions or lane radii change, map clicks and marker painting stay aligned automatically.
 - UI copy is intentionally sparse: no action-hint sentence or tutorial blurbs. Fuel costs live on the command buttons, and mechanics are meant to be learned from the moving board and event tape.
-- `draw_selected`, `draw_traffic_panel`, and `draw_log` use fixed panel heights sized for seven ships on a 1200×780 window. Recheck the screenshot after changing row counts or font sizes.
+- `draw_selected`, `draw_traffic_panel`, and `draw_log` use fixed panel heights sized for seven ships on a 1200×780 window. The map panel has header 20 + gap 6 + canvas (`MAP_H` 648) and no bottom legend row. Recheck the screenshot after changing row counts, map height, or font sizes.
 
 ## Web
 

@@ -5,7 +5,7 @@ pub const PI: f32 = 3.1415927
 pub const WIN_W: f32 = 1200.0
 pub const WIN_H: f32 = 780.0
 pub const MAP_W: f32 = 750.0
-pub const MAP_H: f32 = 620.0
+pub const MAP_H: f32 = 648.0
 
 pub const MAX_PORTS: u64 = 2u64
 pub const MAX_SHIPS: u64 = 7u64
@@ -1017,9 +1017,6 @@ fn draw_map_panel(s: State, mut v: ui.View<Msg>) {
         ..base_style()
     })
     let head = v.style(ui.Style { font: mono(11.0), color: .Some(col_mint()), ..base_style() })
-    let key_low = v.style(ui.Style { font: mono(10.0), color: .Some(col_amber()), ..base_style() })
-    let key_station = v.style(ui.Style { font: mono(10.0), color: .Some(col_mint()), ..base_style() })
-    let key_high = v.style(ui.Style { font: mono(10.0), color: .Some(col_dim()), ..base_style() })
     v.col("map-panel", ui.Box { w: .Fixed(770.0), h: .Fixed(700.0), gap: 6.0, style: panel }) { mut v =>
         v.row("map-head", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center }) { mut v =>
             v.text("map-title", "ORBITAL SECTION  /  PROGRADE FRAME", head)
@@ -1040,11 +1037,6 @@ fn draw_map_panel(s: State, mut v: ui.View<Msg>) {
                 }
                 _ => .Pass
             }
-        }
-        v.row("key", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 18.0 }) { mut v =>
-            v.text("k-low", "LOW  +160 m/s", key_low)
-            v.text("k-station", "STATION  0 m/s", key_station)
-            v.text("k-high", "HIGH  -180 m/s", key_high)
         }
     }
 }
