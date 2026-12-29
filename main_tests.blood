@@ -35,6 +35,17 @@ test "lower orbits drift faster and carry positive relative velocity" {
     assert transfer_cost(.High, .Station) == HIGH_COST
 }
 
+test "all three lanes move prograde in the inertial map frame" {
+    let low = STATION_RATE + orbit_rate(.Low)
+    let station = STATION_RATE + orbit_rate(.Station)
+    let high = STATION_RATE + orbit_rate(.High)
+    assert low > station
+    assert station > high
+    assert high > 0.0
+    let s = State { shift_time: 10.0 }
+    assert near(station_angle(s), 3.0, 0.001)
+}
+
 test "only adjacent staging orbits can be reached" {
     assert raise_target(.Low) is .Some(.Station)
     assert raise_target(.Station) is .Some(.High)

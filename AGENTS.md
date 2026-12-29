@@ -18,12 +18,15 @@ This is a Blood workspace (`workspace.blood`, members `.` and `web`). Read `READ
 - `main_tests.blood`: domain tests plus a headless draw smoke test.
 - State starts on the title card (`running = false`); the **OPEN SHIFT** button starts the tick loop. `Tick` reschedules itself every 33 ms while running and not paused.
 - Wall-clock time goes through `now_ns(s)`: native uses `std.perf.now_ns()`, while `web/main.blood` sets `state.host_now_ns` from the JS `performance.now()` clock. Do not call `std.perf.now_ns()` directly in the tick path.
+- The simulation stores station-relative phase; the map renders the inertial prograde frame using `station_angle(s)` and rotates the station icon and capture gate around the ring. All lanes have positive absolute rate (`STATION_RATE + orbit_rate`). Keep that property if lane constants change.
 - `paint_map` and `ship_screen_point` share `map_geom`; if map dimensions or lane radii change, map clicks and marker painting stay aligned automatically.
+- UI copy is intentionally sparse: no action-hint sentence or tutorial blurbs. Fuel costs live on the command buttons, and mechanics are meant to be learned from the moving board and event tape.
 - `draw_selected`, `draw_traffic_panel`, and `draw_log` use fixed panel heights sized for seven ships on a 1200×780 window. Recheck the screenshot after changing row counts or font sizes.
 
 ## Web
 
 - `web/index.html` keeps `#surface` at a logical 1200×780; `web/app.js` scales it with a CSS transform to fit the viewport. Host pointer mapping uses `getBoundingClientRect`, so do not change `#surface` to a fluid width without rechecking map clicks.
+- `web/app.js` handles viewport fitting, fullscreen + landscape lock, the `FULLSCREEN` fallback button and the portrait rotate card.
 - `web/host.js` and `web/patch_ui_wgsl.py` are copied from the working `blood-racer` web host with its local performance patches: short-deadline timers wait on `requestAnimationFrame`, pointer moves coalesce per frame, canvas DPR is capped at 1.5, and straight shader strokes use an analytic projection. Keep those patches when updating Blood's host.
 - `web/build_web.sh` stages `web/dist`; `web/dist/` is generated and ignored by Git. Do not hand-edit it.
 - On osprey, `bd-traffic-control-web.service` runs `web/serve.py` on `127.0.0.1:8096` with no-cache headers; `tailscale serve --bg --https=8446 http://127.0.0.1:8096` exposes it tailnet-only. The unit is installed at `/etc/systemd/system/bd-traffic-control-web.service`. Never bind the server to `0.0.0.0`.

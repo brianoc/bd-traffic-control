@@ -7,7 +7,9 @@ The station sits in an equatorial orbit with two docking ports. Traffic arrives 
 - **Surface lift traffic** enters the low staging orbit and must climb to the station.
 - **Insertion traffic** enters the high staging orbit and must drop to the station.
 
-The station orbit is fixed at angle zero in the station-rotating frame. Low orbit drifts ahead of the station, high orbit falls behind it, and the station orbit keeps its phase. Use those two phasing lanes to time an arrival into the amber capture gate, then dock. Docked ships can be undocked to free a port and sent outbound to high orbit.
+Docking is tracked in the station-rotating frame: low orbit drifts ahead of the station, high orbit falls behind it, and the station orbit keeps its phase. Use those two phasing lanes to time an arrival into the amber capture gate, then dock. Docked ships can be undocked to free a port and sent outbound to high orbit.
+
+The map is drawn in the inertial prograde frame instead: the station and every ship orbit counterclockwise, low lanes move fastest, high lanes slowest, and the station visibly overtakes high traffic while low traffic overtakes the station. The capture gate and port markers ride around the ring with the station. Nothing is flying retrograde; a high-orbit ship only appears to fall behind in the station-fixed view because the station has the faster orbit.
 
 ## Playing
 
@@ -70,7 +72,7 @@ The web build is served tailnet-only at <https://osprey.gibbon-skink.ts.net:8446
 web/build_web.sh
 ```
 
-Add `?debug` to the URL for a renderer/FPS overlay. The web shell requests fullscreen and landscape on first interaction where supported; portrait phones show a rotate card instead of a tiny board. `web/dist/` is generated and ignored by Git.
+Add `?debug` to the URL for a renderer/FPS overlay. The web shell requests fullscreen and landscape on first interaction where supported, shows a `FULLSCREEN` button when it is not active, and displays a rotate card on portrait phones instead of a tiny board. A home-screen launch uses `display: fullscreen` and `orientation: landscape` from the manifest. `web/dist/` is generated and ignored by Git.
 
 ## Art direction
 

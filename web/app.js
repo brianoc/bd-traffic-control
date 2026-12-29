@@ -5,6 +5,7 @@
   const W = 1200
   const H = 780
   const surface = document.getElementById('surface')
+  const fsButton = document.getElementById('fullscreen')
 
   function fit() {
     if (!surface) return
@@ -14,32 +15,52 @@
     surface.style.transform = `translate(-50%, -50%) scale(${scale})`
   }
 
+  function syncFullscreenButton() {
+    if (!fsButton) return
+    fsButton.hidden = !!document.fullscreenElement || document.fullscreenEnabled === false
+  }
+
   fit()
   window.addEventListener('resize', fit)
   window.addEventListener('orientationchange', fit)
   window.visualViewport?.addEventListener('resize', fit)
-  document.addEventListener('fullscreenchange', fit)
+  document.addEventListener('fullscreenchange', function () {
+    fit()
+    syncFullscreenButton()
+    setTimeout(fit, 120)
+  })
   setTimeout(fit, 80)
 
-  // Enter full screen and ask for landscape on the first touch or key press.
-  // A home-screen launch (manifest display: fullscreen) is already full screen.
-  let tried = false
-  function goFullscreen() {
-    if (tried || document.fullscreenElement) return
-    tried = true
+  // Fullscreen + landscape lock. Chrome Android allows `requestFullscreen`
+  // from a user gesture; a home-screen launch with manifest display
+  // `fullscreen` is already fullscreen. The corner button is a second, direct
+  // gesture for when the first tap was consumed or denied.
+  let autoTried = false
+  function enterFullscreen() {
     const root = document.documentElement
-    if (typeof root.requestFullscreen === 'function') {
-      root.requestFullscreen({ navigationUI: 'hide' }).then(function () {
-        if (screen.orientation && typeof screen.orientation.lock === 'function') {
-          screen.orientation.lock('landscape').catch(function () {})
-        }
-        setTimeout(fit, 120)
-      }).catch(function () {})
-    }
+    if (!root || typeof root.requestFullscreen !== 'function') return Promise.resolve()
+    if (document.fullscreenElement) return Promise.resolve()
+    return root.requestFullscreen({ navigationUI: 'hide' }).then(function () {
+      if (screen.orientation && typeof screen.orientation.lock === 'function') {
+        screen.orientation.lock('landscape').catch(function () {})
+      }
+      setTimeout(fit, 120)
+    }).catch(function () {})
   }
 
-  window.addEventListener('pointerdown', goFullscreen, { capture: true })
-  window.addEventListener('keydown', goFullscreen, { capture: true })
+  function autoFullscreen() {
+    if (autoTried || document.fullscreenElement) return
+    autoTried = true
+    enterFullscreen()
+  }
+
+  fsButton?.addEventListener('click', function (event) {
+    event.stopPropagation()
+    enterFullscreen()
+  })
+  window.addEventListener('pointerdown', autoFullscreen, { capture: true })
+  window.addEventListener('keydown', autoFullscreen, { capture: true })
+  syncFullscreenButton()
 
   // Optional `?debug` overlay: renderer, FPS, and CSS viewport size.
   if (location.search.includes('debug')) {
