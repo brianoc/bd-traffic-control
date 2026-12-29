@@ -1,0 +1,205 @@
+namespace bd_traffic
+
+priv fn near(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn solo(kind: ShipKind, orbit: Orbit, phase: f32, fuel: f32) -> State {
+    let s = State { spawn_timer: 9999.0 }
+    let id = add_ship(mut s, kind, orbit, phase, fuel)
+    s.selected = id
+    s
+}
+
+test "new shift opens with a quiet board and three seeded strips" {
+    let s = new_state()
+    assert !s.running && !s.paused
+    assert s.ships.len() == 3u64
+    assert s.selected == s.ships[0u64].id
+    assert s.docked_total == 0u64 && s.departed_total == 0u64
+    assert s.ships[0u64].orbit == .Low
+    assert s.ships[1u64].orbit == .High
+    assert s.ships[2u64].orbit == .Low
+}
+
+test "lower orbits drift faster and carry positive relative velocity" {
+    assert orbit_rate(.Low) > 0.0
+    assert orbit_rate(.Station) == 0.0
+    assert orbit_rate(.High) < 0.0
+    assert orbit_rel_dv(.Low) > 0
+    assert orbit_rel_dv(.Station) == 0
+    assert orbit_rel_dv(.High) < 0
+    assert transfer_cost(.Low, .Station) == LOW_COST
+    assert transfer_cost(.Station, .Low) == LOW_COST
+    assert transfer_cost(.Station, .High) == HIGH_COST
+    assert transfer_cost(.High, .Station) == HIGH_COST
+}
+
+test "only adjacent staging orbits can be reached" {
+    assert raise_target(.Low) is .Some(.Station)
+    assert raise_target(.Station) is .Some(.High)
+    assert raise_target(.High) is .None
+    assert lower_target(.Low) is .None
+    assert lower_target(.Station) is .Some(.Low)
+    assert lower_target(.High) is .Some(.Station)
+}
+
+test "holding ships drift in the station frame" {
+    let s = solo(.Surface, .Low, 0.0, 50.0)
+    advance(mut s, 1.0)
+    assert near(s.ships[0u64].phase, 0.26, 0.001)
+    let h = solo(.Insertion, .High, 0.0, 50.0)
+    advance(mut h, 1.0)
+    assert near(h.ships[0u64].phase, -0.15, 0.001)
+    let st = solo(.Surface, .Station, 0.4, 50.0)
+    advance(mut st, 1.0)
+    assert near(st.ships[0u64].phase, 0.4, 0.0001)
+}
+
+test "raising from low burns fuel and can time a station capture" {
+    let s = solo(.Surface, .Low, -0.312, 50.0)
+    assert can_raise(s, 0u64)
+    order_raise(mut s, 0u64)
+    assert s.ships[0u64].mode == .Transfer
+    assert s.ships[0u64].fuel == 38.0
+    advance(mut s, 1.2)
+    assert s.ships[0u64].mode == .Transfer
+    assert s.ships[0u64].orbit == .Low
+    advance(mut s, 1.3)
+    assert s.ships[0u64].mode == .Holding
+    assert s.ships[0u64].orbit == .Station
+    assert near(wrap_angle(s.ships[0u64].phase), 0.0, 0.035)
+    assert can_dock(s, 0u64)
+}
+
+test "lowering from high reaches the station faster than it left it" {
+    let s = solo(.Insertion, .High, 0.18, 50.0)
+    assert can_lower(s, 0u64)
+    order_lower(mut s, 0u64)
+    assert s.ships[0u64].fuel == 40.0
+    advance(mut s, 2.5)
+    assert s.ships[0u64].mode == .Holding
+    assert s.ships[0u64].orbit == .Station
+    assert near(wrap_angle(s.ships[0u64].phase), 0.0, 0.04)
+    assert can_dock(s, 0u64)
+}
+
+test "a ship cannot burn without the fuel for the transfer" {
+    let s = solo(.Surface, .Low, 0.0, 5.0)
+    assert !can_raise(s, 0u64)
+    order_raise(mut s, 0u64)
+    assert s.ships[0u64].mode == .Holding
+    assert s.ships[0u64].fuel == 5.0
+    assert s.log[s.log.len() - 1u64].contains("cannot raise")
+}
+
+test "docking needs station orbit, the capture window, a free port and fuel" {
+    let s = solo(.Surface, .Station, 0.10, 10.0)
+    assert can_dock(s, 0u64)
+    order_dock(mut s, 0u64)
+    assert s.ships[0u64].mode == .Docked
+    assert s.ships[0u64].port == 1u8
+    assert s.ships[0u64].fuel == 9.0
+    assert s.docked_total == 1u64 && s.score == 100
+    assert port_count(s) == 1u64
+    assert can_undock(s, 0u64)
+
+    let off = solo(.Surface, .Station, 0.9, 10.0)
+    assert !can_dock(off, 0u64)
+    order_dock(mut off, 0u64)
+    assert off.ships[0u64].mode == .Holding
+    assert off.docked_total == 0u64
+
+    let low = solo(.Surface, .Low, 0.0, 10.0)
+    assert !can_dock(low, 0u64)
+
+    let broke = solo(.Surface, .Station, 0.0, 0.0)
+    assert !can_dock(broke, 0u64)
+    let reserve = solo(.Surface, .Station, 0.0, 1.0)
+    assert !can_dock(reserve, 0u64)
+}
+
+test "two ports fill and undocking releases one" {
+    let s = State { spawn_timer: 9999.0 }
+    let a = add_ship(mut s, .Surface, .Station, 0.0, 20.0)
+    let _b = add_ship(mut s, .Insertion, .Station, 0.0, 20.0)
+    let c = add_ship(mut s, .Surface, .Station, 0.0, 20.0)
+    s.selected = a
+    order_dock(mut s, 0u64)
+    order_dock(mut s, 1u64)
+    assert port_count(s) == 2u64
+    assert free_port(s) is .None
+    assert !can_dock(s, 2u64)
+    order_dock(mut s, 2u64)
+    assert s.ships[2u64].mode == .Holding
+    assert s.docked_total == 2u64
+
+    order_undock(mut s, 0u64)
+    assert s.ships[0u64].mode == .Departing
+    assert free_port(s) is .Some(1u8)
+    assert can_dock(s, 2u64)
+    order_dock(mut s, 2u64)
+    assert s.ships[2u64].mode == .Docked
+    assert s.ships[2u64].port == 1u8
+    s.selected = c
+    advance(mut s, 2.5)
+    assert s.departed_total == 1u64
+    assert s.ships.len() == 2u64
+    assert s.score == 420
+    assert find_ship(s, a) is .None
+}
+
+test "scrubbing returns a holding ship to parking" {
+    let s = solo(.Surface, .Low, 0.2, 8.0)
+    order_scrub(mut s, 0u64)
+    assert s.ships.len() == 0u64
+    assert s.scrubbed_total == 1u64
+    assert s.score == -40
+    assert s.selected == 0u64
+}
+
+test "spawning respects the traffic cap and seeds both directions" {
+    let s = State { spawn_timer: 0.0 }
+    let mut_i = 0u64
+    while mut_i < 10u64 {
+        s.spawn_timer = 0.0
+        advance(mut s, 0.01)
+        mut_i += 1u64
+    }
+    assert s.ships.len() == MAX_SHIPS
+    s.spawn_timer = 0.0
+    advance(mut s, 0.01)
+    assert s.ships.len() == MAX_SHIPS
+    let low = 0u64
+    let high = 0u64
+    for i in 0..s.ships.len() {
+        if s.ships[i].orbit == .Low { low += 1u64 }
+        if s.ships[i].orbit == .High { high += 1u64 }
+    }
+    assert low > 0u64 && high > 0u64
+}
+
+test "fuel bar and clock formatting stay terse" {
+    assert fuel_bar(0.0) == "[............]"
+    assert fuel_bar(MAX_FUEL) == "[############]"
+    assert fmt_mps(160) == "+160"
+    assert fmt_mps(-180) == "-180"
+    assert fmt_mps(0) == "0"
+    assert fmt_clock(0.0) == "T+ 0:00"
+    assert fmt_clock(65.0) == "T+ 1:05"
+    assert fmt_clock(600.0) == "T+ 10:00"
+}
+
+test "both the start card and the live board build in a headless scene" {
+    let s = new_state()
+    let w = ui.Scene.open<Msg>(64u64, WIN_W, WIN_H)
+    let sh = ui.FakeShell {}
+    let boot_frame = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert !(boot_frame is .Idle)
+
+    let w2 = ui.Scene.open<Msg>(64u64, WIN_W, WIN_H)
+    let live = new_state()
+    live.running = true
+    let live_frame = w2.step_with(live, mut sh, ui.OutlineText {}, draw)
+    assert !(live_frame is .Idle)
+}

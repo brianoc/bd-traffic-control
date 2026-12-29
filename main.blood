@@ -1,0 +1,1279 @@
+namespace bd_traffic
+
+pub const TAU: f32 = 6.2831855
+pub const PI: f32 = 3.1415927
+pub const WIN_W: f32 = 1200.0
+pub const WIN_H: f32 = 780.0
+pub const MAP_W: f32 = 750.0
+pub const MAP_H: f32 = 620.0
+
+pub const MAX_PORTS: u64 = 2u64
+pub const MAX_SHIPS: u64 = 7u64
+pub const MAX_FUEL: f32 = 70.0
+pub const DOCK_WINDOW: f32 = 0.24
+pub const DOCK_COST: f32 = 1.0
+pub const UNDOCK_COST: f32 = 1.0
+pub const TRANSFER_TIME: f32 = 2.4
+pub const SPAWN_MIN: f32 = 7.0
+pub const SPAWN_MAX: f32 = 13.0
+
+pub const LOW_R: f32 = 150.0
+pub const STATION_R: f32 = 235.0
+pub const HIGH_R: f32 = 320.0
+pub const PLANET_R: f32 = 60.0
+
+pub const LOW_COST: f32 = 12.0
+pub const HIGH_COST: f32 = 10.0
+
+@derive(Copy, Eq)
+pub enum Orbit {
+    Low
+    Station
+    High
+}
+
+@derive(Copy, Eq)
+pub enum ShipKind {
+    Surface
+    Insertion
+}
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Holding
+    Transfer
+    Docked
+    Departing
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Start
+    Tick
+    Pause
+    Select { id: u64 }
+    Raise
+    Lower
+    Dock
+    Undock
+    Scrub
+}
+
+pub struct Ship {
+    pub id: u64
+    pub callsign: str
+    pub kind: ShipKind
+    pub orbit: Orbit
+    pub phase: f32
+    pub fuel: f32
+    pub mode: Mode
+    pub transfer_from: Orbit
+    pub transfer_to: Orbit
+    pub transfer_t: f32
+    pub transfer_dur: f32
+    pub port: u8
+}
+
+pub struct State {
+    pub ships: Vec<Ship> = []
+    pub selected: u64 = 0u64
+    pub next_id: u64 = 1u64
+    pub running: bool = false
+    pub paused: bool = false
+    pub tick_pending: bool = false
+    pub shift_time: f32 = 0.0
+    pub spawn_timer: f32 = 5.0
+    /// Non-zero host monotonic clock in ns. The web bridge sets this from JS
+    /// `performance.now()`; native hosts leave it zero and use `std.perf.now_ns()`.
+    pub host_now_ns: u64 = 0u64
+    pub last_ns: u64 = 0u64
+    pub rng_seed: u64 = 0x9e3779b97f4a7c15u64
+    pub score: i64 = 0
+    pub docked_total: u64 = 0u64
+    pub departed_total: u64 = 0u64
+    pub scrubbed_total: u64 = 0u64
+    pub log: Vec<str> = []
+}
+
+// ---------------------------------------------------------------------------
+// Orbit model
+// ---------------------------------------------------------------------------
+
+pub fn wrap_angle(a: f32) -> f32 {
+    std.f32.atan2(std.f32.sin(a), std.f32.cos(a))
+}
+
+pub fn smooth01(t: f32) -> f32 {
+    let x = std.f32.clamp(t, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+pub fn orbit_name(o: Orbit) -> str {
+    match o {
+        .Low => "LOW"
+        .Station => "STATION"
+        .High => "HIGH"
+    }
+}
+
+pub fn orbit_blurb(o: Orbit) -> str {
+    match o {
+        .Low => "FAST LANE"
+        .Station => "STATION ORBIT"
+        .High => "SLOW LANE"
+    }
+}
+
+pub fn orbit_drift_label(o: Orbit) -> str {
+    match o {
+        .Low => "+0.26 RAD/S"
+        .Station => "0.00 RAD/S"
+        .High => "-0.15 RAD/S"
+    }
+}
+
+pub fn orbit_radius(o: Orbit) -> f32 {
+    match o {
+        .Low => LOW_R
+        .Station => STATION_R
+        .High => HIGH_R
+    }
+}
+
+/// Relative angular velocity in the station-rotating frame, radians per second.
+pub fn orbit_rate(o: Orbit) -> f32 {
+    match o {
+        .Low => 0.26
+        .Station => 0.0
+        .High => -0.15
+    }
+}
+
+/// Relative velocity to the station in metres per second.
+pub fn orbit_rel_dv(o: Orbit) -> i64 {
+    match o {
+        .Low => 160
+        .Station => 0
+        .High => -180
+    }
+}
+
+pub fn raise_target(o: Orbit) -> Option<Orbit> {
+    match o {
+        .Low => .Some(.Station)
+        .Station => .Some(.High)
+        .High => .None
+    }
+}
+
+pub fn lower_target(o: Orbit) -> Option<Orbit> {
+    match o {
+        .Low => .None
+        .Station => .Some(.Low)
+        .High => .Some(.Station)
+    }
+}
+
+pub fn transfer_cost(from: Orbit, to: Orbit) -> f32 {
+    if from == to { return 0.0 }
+    let pair_low = (from == .Low && to == .Station) || (from == .Station && to == .Low)
+    if pair_low { LOW_COST } else { HIGH_COST }
+}
+
+pub fn ship_orbit_radius(sh: Ship) -> f32 {
+    match sh.mode {
+        .Docked => orbit_radius(.Station)
+        .Holding => orbit_radius(sh.orbit)
+        .Transfer => {
+            let from_r = orbit_radius(sh.transfer_from)
+            let to_r = orbit_radius(sh.transfer_to)
+            let k = smooth01(sh.transfer_t)
+            from_r + (to_r - from_r) * k
+        }
+        .Departing => {
+            let k = smooth01(sh.transfer_t)
+            orbit_radius(.Station) + (orbit_radius(.High) - orbit_radius(.Station)) * k
+        }
+    }
+}
+
+pub fn ship_rel_dv(sh: Ship) -> i64 {
+    match sh.mode {
+        .Docked => 0
+        .Holding => orbit_rel_dv(sh.orbit)
+        .Transfer => {
+            let a = orbit_rel_dv(sh.transfer_from).to_f32()
+            let b = orbit_rel_dv(sh.transfer_to).to_f32()
+            (a + (b - a) * smooth01(sh.transfer_t)).to_i64()
+        }
+        .Departing => {
+            let a = orbit_rel_dv(.Station).to_f32()
+            let b = orbit_rel_dv(.High).to_f32()
+            (a + (b - a) * smooth01(sh.transfer_t)).to_i64()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Simulation
+// ---------------------------------------------------------------------------
+
+pub fn next_unit(mut s: State) -> f32 {
+    let rng = std.rand.seeded(s.rng_seed)
+    let v = rng.unit_f32()
+    s.rng_seed = rng.next()
+    v
+}
+
+pub fn push_log(mut s: State, text: str) {
+    s.log.push(text.clone())
+    if s.log.len() > 10u64 {
+        let _ = s.log.remove(0u64) ?? ""
+    }
+}
+
+pub fn find_ship(s: State, id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    for i in 0..s.ships.len() {
+        if s.ships[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn selected_index(s: State) -> Option<u64> {
+    find_ship(s, s.selected)
+}
+
+pub fn port_occupied(s: State, port: u8) -> bool {
+    for i in 0..s.ships.len() {
+        if s.ships[i].mode == .Docked && s.ships[i].port == port { return true }
+    }
+    false
+}
+
+pub fn free_port(s: State) -> Option<u8> {
+    for p in 1..=MAX_PORTS {
+        let port = p.to_u8()
+        if !port_occupied(s, port) { return .Some(port) }
+    }
+    .None
+}
+
+pub fn port_count(s: State) -> u64 {
+    let n = 0u64
+    for i in 0..s.ships.len() {
+        if s.ships[i].mode == .Docked { n += 1u64 }
+    }
+    n
+}
+
+pub fn add_ship(mut s: State, kind: ShipKind, orbit: Orbit, phase: f32, fuel: f32) -> u64 {
+    let id = s.next_id
+    s.next_id += 1u64
+    let prefix = match kind {
+        .Surface => "LIFT"
+        .Insertion => "BURN"
+    }
+    let callsign = if id < 10u64 { "$prefix-0$id" } else { "$prefix-$id" }
+    s.ships.push(Ship {
+        id
+        callsign
+        kind
+        orbit
+        phase: wrap_angle(phase)
+        fuel
+        mode: .Holding
+        transfer_from: orbit
+        transfer_to: orbit
+        transfer_t: 0.0
+        transfer_dur: TRANSFER_TIME
+        port: 0u8
+    })
+    id
+}
+
+pub fn spawn_ship(mut s: State) {
+    let kind: ShipKind = if next_unit(mut s) < 0.5 { .Surface } else { .Insertion }
+    let orbit: Orbit = match kind {
+        .Surface => .Low
+        .Insertion => .High
+    }
+    let phase = -PI + next_unit(mut s) * TAU
+    let fuel = 48.0 + next_unit(mut s) * 22.0
+    let id = add_ship(mut s, kind, orbit, phase, fuel)
+    let idx = find_ship(s, id)
+    if idx is .Some(i) {
+        let name = s.ships[i].callsign.clone()
+        push_log(mut s, "NEW CONTACT: $name on ${orbit_name(orbit)}")
+    }
+    if s.selected == 0u64 { s.selected = id }
+}
+
+pub fn ensure_selection(mut s: State) {
+    let still_there = find_ship(s, s.selected).is_some()
+    if !still_there {
+        if s.ships.len() > 0u64 { s.selected = s.ships[0u64].id } else { s.selected = 0u64 }
+    }
+}
+
+pub fn seed_shift(mut s: State) {
+    let a = add_ship(mut s, .Surface, .Low, -0.85, 64.0)
+    let _ = add_ship(mut s, .Insertion, .High, 0.92, 58.0)
+    let _ = add_ship(mut s, .Surface, .Low, 2.75, 54.0)
+    s.selected = a
+    s.next_id = 4u64
+    s.spawn_timer = 5.0
+    push_log(mut s, "ORBITAL TRAFFIC CONTROL ONLINE")
+    push_log(mut s, "LANE KEY: LOW FAST / HIGH SLOW")
+    push_log(mut s, "STATION HOLDING / TWO PORTS OPEN")
+}
+
+pub fn new_state() -> State {
+    let s = State {}
+    seed_shift(mut s)
+    s
+}
+
+pub fn can_raise(s: State, i: u64) -> bool {
+    if s.ships[i].mode != .Holding { return false }
+    let from = s.ships[i].orbit
+    let target = raise_target(from)
+    if target is .Some(to) { s.ships[i].fuel >= transfer_cost(from, to) } else { false }
+}
+
+pub fn can_lower(s: State, i: u64) -> bool {
+    if s.ships[i].mode != .Holding { return false }
+    let from = s.ships[i].orbit
+    let target = lower_target(from)
+    if target is .Some(to) { s.ships[i].fuel >= transfer_cost(from, to) } else { false }
+}
+
+pub fn can_dock(s: State, i: u64) -> bool {
+    if s.ships[i].mode != .Holding { return false }
+    if s.ships[i].orbit != .Station { return false }
+    if std.f32.abs(wrap_angle(s.ships[i].phase)) > DOCK_WINDOW { return false }
+    if free_port(s).is_none() { return false }
+    s.ships[i].fuel >= DOCK_COST + UNDOCK_COST
+}
+
+pub fn can_undock(s: State, i: u64) -> bool {
+    s.ships[i].mode == .Docked && s.ships[i].fuel >= UNDOCK_COST
+}
+
+pub fn can_scrub(s: State, i: u64) -> bool {
+    s.ships[i].mode == .Holding
+}
+
+pub fn order_raise(mut s: State, i: u64) {
+    let name = s.ships[i].callsign.clone()
+    if !can_raise(s, i) {
+        push_log(mut s, "HOLD: $name cannot raise")
+        return
+    }
+    let from = s.ships[i].orbit
+    let to = raise_target(from) ?? .Station
+    let cost = transfer_cost(from, to)
+    let cost_i = cost.to_i64()
+    s.ships[i].fuel -= cost
+    s.ships[i].mode = .Transfer
+    s.ships[i].transfer_from = from
+    s.ships[i].transfer_to = to
+    s.ships[i].transfer_t = 0.0
+    s.ships[i].transfer_dur = TRANSFER_TIME
+    push_log(mut s, "BURN: $name ${orbit_name(from)} > ${orbit_name(to)}  -$cost_i fuel")
+}
+
+pub fn order_lower(mut s: State, i: u64) {
+    let name = s.ships[i].callsign.clone()
+    if !can_lower(s, i) {
+        push_log(mut s, "HOLD: $name cannot lower")
+        return
+    }
+    let from = s.ships[i].orbit
+    let to = lower_target(from) ?? .Station
+    let cost = transfer_cost(from, to)
+    let cost_i = cost.to_i64()
+    s.ships[i].fuel -= cost
+    s.ships[i].mode = .Transfer
+    s.ships[i].transfer_from = from
+    s.ships[i].transfer_to = to
+    s.ships[i].transfer_t = 0.0
+    s.ships[i].transfer_dur = TRANSFER_TIME
+    push_log(mut s, "BURN: $name ${orbit_name(from)} > ${orbit_name(to)}  -$cost_i fuel")
+}
+
+pub fn order_dock(mut s: State, i: u64) {
+    let name = s.ships[i].callsign.clone()
+    if !can_dock(s, i) {
+        push_log(mut s, "HOLD: $name not cleared to dock")
+        return
+    }
+    let port = free_port(s) ?? 1u8
+    s.ships[i].fuel -= DOCK_COST
+    s.ships[i].mode = .Docked
+    s.ships[i].orbit = .Station
+    s.ships[i].phase = 0.0
+    s.ships[i].port = port
+    s.docked_total += 1u64
+    s.score += 100
+    let p = if port == 1u8 { "A" } else { "B" }
+    push_log(mut s, "DOCKED: $name on port $p")
+}
+
+pub fn order_undock(mut s: State, i: u64) {
+    let name = s.ships[i].callsign.clone()
+    if !can_undock(s, i) {
+        push_log(mut s, "HOLD: $name cannot undock")
+        return
+    }
+    s.ships[i].fuel -= UNDOCK_COST
+    s.ships[i].mode = .Departing
+    s.ships[i].port = 0u8
+    s.ships[i].orbit = .Station
+    s.ships[i].transfer_from = .Station
+    s.ships[i].transfer_to = .High
+    s.ships[i].transfer_t = 0.0
+    s.ships[i].transfer_dur = TRANSFER_TIME
+    push_log(mut s, "UNDOCK: $name released to HIGH")
+}
+
+pub fn remove_ship_at(mut s: State, i: u64) -> bool {
+    let removed = try { let _ = s.ships.remove(i)?; true } catch { NotFound {} => false }
+    removed
+}
+
+pub fn order_scrub(mut s: State, i: u64) {
+    if !can_scrub(s, i) { return }
+    let name = s.ships[i].callsign.clone()
+    let orbit = s.ships[i].orbit
+    let _ = remove_ship_at(mut s, i)
+    s.scrubbed_total += 1u64
+    s.score -= 40
+    ensure_selection(mut s)
+    push_log(mut s, "SCRUB: $name returned to ${orbit_name(orbit)} parking")
+}
+
+pub fn advance(mut s: State, dt: f32) {
+    if dt <= 0.0 { return }
+    s.shift_time += dt
+
+    s.spawn_timer -= dt
+    if s.spawn_timer <= 0.0 {
+        if s.ships.len() < MAX_SHIPS {
+            spawn_ship(mut s)
+            s.spawn_timer = SPAWN_MIN + next_unit(mut s) * (SPAWN_MAX - SPAWN_MIN)
+        } else {
+            s.spawn_timer = 2.0
+        }
+    }
+
+    let mut_i = s.ships.len()
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        let mode = s.ships[mut_i].mode
+        if mode == .Docked {
+            continue
+        }
+        if mode == .Holding {
+            let o = s.ships[mut_i].orbit
+            s.ships[mut_i].phase = wrap_angle(s.ships[mut_i].phase + orbit_rate(o) * dt)
+            continue
+        }
+
+        let dur = s.ships[mut_i].transfer_dur
+        let t0 = s.ships[mut_i].transfer_t
+        let t1 = std.f32.min(1.0, t0 + dt / dur)
+        let mid = (t0 + t1) * 0.5
+        let (from, to) = if mode == .Departing {
+            (Orbit.Station, Orbit.High)
+        } else {
+            (s.ships[mut_i].transfer_from, s.ships[mut_i].transfer_to)
+        }
+        let rate0 = orbit_rate(from)
+        let rate1 = orbit_rate(to)
+        let rate = rate0 + (rate1 - rate0) * mid
+        s.ships[mut_i].phase = wrap_angle(s.ships[mut_i].phase + rate * dt)
+        s.ships[mut_i].transfer_t = t1
+
+        if t1 >= 1.0 {
+            if mode == .Departing {
+                let name = s.ships[mut_i].callsign.clone()
+                let _ = remove_ship_at(mut s, mut_i)
+                s.departed_total += 1u64
+                s.score += 120
+                push_log(mut s, "OUTBOUND: $name clear of station")
+            } else {
+                s.ships[mut_i].mode = .Holding
+                s.ships[mut_i].orbit = to
+                let name = s.ships[mut_i].callsign.clone()
+                push_log(mut s, "ARRIVED: $name on ${orbit_name(to)}")
+            }
+        }
+    }
+    ensure_selection(mut s)
+}
+
+pub fn now_ns(s: State) -> u64 {
+    if s.host_now_ns != 0u64 { s.host_now_ns } else { std.perf.now_ns() }
+}
+
+pub fn apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Start => {
+            if !s.running {
+                s.running = true
+                s.paused = false
+                s.last_ns = 0u64
+                s.tick_pending = true
+                push_log(mut s, "SHIFT OPEN // GOOD LUCK, CONTROLLER")
+                cmds.after(std.time.millis(33), .Tick)
+            }
+        }
+        .Tick => {
+            s.tick_pending = false
+            if s.running && !s.paused {
+                let now = now_ns(s)
+                let dt: f32 = if s.last_ns == 0u64 || now <= s.last_ns {
+                    1.0 / 60.0
+                } else {
+                    std.f32.min((now - s.last_ns).to_f32() / 1000000000.0, 0.05)
+                }
+                s.last_ns = now
+                advance(mut s, dt)
+                s.tick_pending = true
+                cmds.after(std.time.millis(33), .Tick)
+            }
+        }
+        .Pause => {
+            if s.running {
+                if s.paused {
+                    s.paused = false
+                    s.last_ns = 0u64
+                    if !s.tick_pending {
+                        s.tick_pending = true
+                        cmds.after(std.time.millis(33), .Tick)
+                    }
+                } else {
+                    s.paused = true
+                }
+            }
+        }
+        .Select { id } => {
+            if find_ship(s, id).is_some() { s.selected = id }
+        }
+        .Raise => {
+            let idx = selected_index(s)
+            if idx is .Some(i) { order_raise(mut s, i) }
+        }
+        .Lower => {
+            let idx = selected_index(s)
+            if idx is .Some(i) { order_lower(mut s, i) }
+        }
+        .Dock => {
+            let idx = selected_index(s)
+            if idx is .Some(i) { order_dock(mut s, i) }
+        }
+        .Undock => {
+            let idx = selected_index(s)
+            if idx is .Some(i) { order_undock(mut s, i) }
+        }
+        .Scrub => {
+            let idx = selected_index(s)
+            if idx is .Some(i) { order_scrub(mut s, i) }
+        }
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    apply(mut s, move msg, mut cmds)
+    move cmds
+}
+
+// ---------------------------------------------------------------------------
+// Text formatting
+// ---------------------------------------------------------------------------
+
+fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+fn pad_left(s: str, width: u64) -> str {
+    let out = ""
+    let n = s.len()
+    if n < width {
+        for _ in 0..width - n { out.push(" ") }
+    }
+    out.push(s)
+    out
+}
+
+pub fn fmt_mps(v: i64) -> str {
+    if v > 0 { "+$v" } else { "$v" }
+}
+
+pub fn fmt_clock(t: f32) -> str {
+    let total = std.f32.max(0.0, t).to_i64()
+    let mins = total / 60i64
+    let secs = total % 60i64
+    if secs < 10i64 { "T+ $mins:0$secs" } else { "T+ $mins:$secs" }
+}
+
+pub fn fuel_bar(fuel: f32) -> str {
+    let cells = 12u64
+    let raw = (std.f32.clamp(fuel, 0.0, MAX_FUEL) / MAX_FUEL * cells.to_f32()).to_i64()
+    let filled = std.num.clamp(raw, 0i64, cells.to_i64()).to_u64()
+    let out = "["
+    for _ in 0..filled { out.push("#") }
+    for _ in filled..cells { out.push(".") }
+    out.push("]")
+    out
+}
+
+pub fn ship_orbit_tag(sh: Ship) -> str {
+    match sh.mode {
+        .Holding => orbit_name(sh.orbit).clone()
+        .Transfer => "> ${orbit_name(sh.transfer_to)}"
+        .Docked => if sh.port == 1u8 { "PORT-A" } else { "PORT-B" }
+        .Departing => "DEPART"
+    }
+}
+
+pub fn ship_row(sh: Ship) -> str {
+    let name = pad_right(sh.callsign, 9)
+    let orb = pad_right(ship_orbit_tag(sh), 9)
+    let fuel = pad_left("${sh.fuel.to_i64()}", 4)
+    let dv = pad_left(fmt_mps(ship_rel_dv(sh)), 7)
+    "$name$orb$fuel $dv"
+}
+
+pub fn row_header() -> str {
+    let a = pad_right("CALLSIGN", 9)
+    let b = pad_right("ORBIT", 9)
+    let c = pad_left("FUEL", 4)
+    let d = pad_left("RELdV", 7)
+    "$a$b$c $d"
+}
+
+// ---------------------------------------------------------------------------
+// Palette and map projection
+// ---------------------------------------------------------------------------
+
+fn col_bg() -> ui.Color { ui.Color.srgb(8u8, 12u8, 11u8, 1.0) }
+fn col_panel() -> ui.Color { ui.Color.srgb(15u8, 23u8, 20u8, 1.0) }
+fn col_panel_hi() -> ui.Color { ui.Color.srgb(23u8, 36u8, 31u8, 1.0) }
+fn col_border() -> ui.Color { ui.Color.srgb(55u8, 84u8, 71u8, 1.0) }
+fn col_grid() -> ui.Color { ui.Color.srgb(33u8, 54u8, 47u8, 1.0) }
+fn col_cream() -> ui.Color { ui.Color.srgb(232u8, 220u8, 184u8, 1.0) }
+fn col_dim() -> ui.Color { ui.Color.srgb(137u8, 140u8, 114u8, 1.0) }
+fn col_amber() -> ui.Color { ui.Color.srgb(232u8, 178u8, 84u8, 1.0) }
+fn col_mint() -> ui.Color { ui.Color.srgb(111u8, 201u8, 170u8, 1.0) }
+fn col_rust() -> ui.Color { ui.Color.srgb(209u8, 98u8, 71u8, 1.0) }
+fn col_planet() -> ui.Color { ui.Color.srgb(28u8, 62u8, 54u8, 1.0) }
+fn col_planet_hi() -> ui.Color { ui.Color.srgb(47u8, 95u8, 80u8, 1.0) }
+fn col_planet_dark() -> ui.Color { ui.Color.srgb(14u8, 37u8, 34u8, 1.0) }
+fn col_land() -> ui.Color { ui.Color.srgb(113u8, 125u8, 78u8, 1.0) }
+
+@derive(Copy)
+pub struct MapGeom {
+    pub cx: f32
+    pub cy: f32
+    pub scale: f32
+}
+
+pub fn map_geom(w: f32, h: f32) -> MapGeom {
+    let span = HIGH_R * 2.0
+    let sx = (w - 96.0) / span
+    let sy = (h - 68.0) / span
+    let sc = std.f32.max(0.1, std.f32.min(sx, sy))
+    MapGeom { cx: w * 0.5, cy: h * 0.5, scale: sc }
+}
+
+pub fn map_xy(g: MapGeom, radius_units: f32, angle: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(
+        g.cx + std.f32.cos(angle) * radius_units * g.scale,
+        g.cy - std.f32.sin(angle) * radius_units * g.scale
+    )
+}
+
+pub fn port_point(g: MapGeom, port: u8) -> ui.canvas.Pt {
+    let station = map_xy(g, STATION_R, 0.0)
+    let dy: f32 = if port == 1u8 { -19.0 } else { 19.0 }
+    ui.canvas.Pt.new(station.x + 9.0, station.y + dy)
+}
+
+pub fn ship_screen_point(g: MapGeom, sh: Ship) -> ui.canvas.Pt {
+    if sh.mode == .Docked { return port_point(g, sh.port) }
+    map_xy(g, ship_orbit_radius(sh), sh.phase)
+}
+
+pub fn pick_ship(s: State, x: f32, y: f32) -> u64 {
+    let g = map_geom(MAP_W, MAP_H)
+    let mut_i = s.ships.len()
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        let p = ship_screen_point(g, s.ships[mut_i])
+        let reach: f32 = if s.ships[mut_i].mode == .Docked { 12.0 } else { 17.0 }
+        if std.f32.hypot(x - p.x, y - p.y) <= reach { return s.ships[mut_i].id }
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Map painting
+// ---------------------------------------------------------------------------
+
+fn paint_planet(cx: f32, cy: f32, r: f32, mut c: ui.canvas.Ctx) {
+    let rows = 13u64
+    let step = (r * 2.0) / rows.to_f32()
+    let w = step * 1.18
+    for k in 0..rows {
+        let yy = -r + (k.to_f32() + 0.5) * step
+        let half = std.f32.sqrt(std.f32.max(0.0, r * r - yy * yy))
+        let base = ui.canvas.StrokeStyle { width: w, ink: col_planet(), caps: 0u32 }
+        c.line(ui.canvas.Pt.new(cx - half, cy + yy), ui.canvas.Pt.new(cx + half, cy + yy), base)
+        let shade = ui.canvas.StrokeStyle { width: w, ink: col_planet_dark(), caps: 0u32 }
+        c.line(ui.canvas.Pt.new(cx + half * 0.22, cy + yy), ui.canvas.Pt.new(cx + half, cy + yy), shade)
+        if yy < r * 0.15 {
+            let hi = ui.canvas.StrokeStyle { width: w, ink: col_planet_hi(), caps: 0u32 }
+            c.line(ui.canvas.Pt.new(cx - half * 0.95, cy + yy), ui.canvas.Pt.new(cx - half * 0.35, cy + yy), hi)
+        }
+    }
+    let land = ui.canvas.StrokeStyle { width: step * 0.78, ink: col_land(), caps: 0u32 }
+    c.line(ui.canvas.Pt.new(cx - r * 0.55, cy - r * 0.24), ui.canvas.Pt.new(cx - r * 0.10, cy - r * 0.24), land)
+    c.line(ui.canvas.Pt.new(cx - r * 0.38, cy - r * 0.02), ui.canvas.Pt.new(cx + r * 0.12, cy - r * 0.02), land)
+    c.line(ui.canvas.Pt.new(cx - r * 0.20, cy + r * 0.20), ui.canvas.Pt.new(cx + r * 0.28, cy + r * 0.20), land)
+    c.line(ui.canvas.Pt.new(cx + r * 0.05, cy + r * 0.42), ui.canvas.Pt.new(cx + r * 0.30, cy + r * 0.42), land)
+    let atmo = ui.canvas.StrokeStyle {
+        width: 1.5, ink: ui.Color.srgb(111u8, 201u8, 170u8, 0.36), caps: ui.CAP_DASH, dash_period: 5.0, dash_duty: 0.45,
+    }
+    c.arc(ui.canvas.Pt.new(cx, cy), r + 4.0, -PI * 0.85, PI * 0.15, atmo)
+}
+
+fn paint_ship_marker(p: ui.canvas.Pt, sh: Ship, selected: bool, mut c: ui.canvas.Ctx) {
+    let ink = if sh.mode == .Docked {
+        col_cream()
+    } else if sh.kind == .Surface {
+        col_amber()
+    } else {
+        col_mint()
+    }
+    let r = if sh.mode == .Docked { 4.0 } else { 5.5 }
+    let top = ui.canvas.Pt.new(p.x, p.y - r)
+    let right = ui.canvas.Pt.new(p.x + r, p.y)
+    let bottom = ui.canvas.Pt.new(p.x, p.y + r)
+    let left = ui.canvas.Pt.new(p.x - r, p.y)
+    c.tri_solid(top, right, bottom, ink, 0u32)
+    c.tri_solid(top, bottom, left, ink, 0u32)
+    if selected {
+        let ring = ui.canvas.StrokeStyle { width: 1.8, ink: col_cream(), caps: ui.CAP_ROUND }
+        c.arc(p, 10.5, 0.0, TAU, ring)
+        let tick = ui.canvas.StrokeStyle { width: 1.5, ink: col_amber(), caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(p.x - 14.0, p.y), ui.canvas.Pt.new(p.x - 11.5, p.y), tick)
+        c.line(ui.canvas.Pt.new(p.x + 11.5, p.y), ui.canvas.Pt.new(p.x + 14.0, p.y), tick)
+    }
+}
+
+pub fn paint_map(s: State, view_w: f32, view_h: f32, mut c: ui.canvas.Ctx) {
+    let g = map_geom(view_w, view_h)
+    let center = ui.canvas.Pt.new(g.cx, g.cy)
+    let r_low = LOW_R * g.scale
+    let r_station = STATION_R * g.scale
+    let r_high = HIGH_R * g.scale
+
+    // Sparse star field outside the staging lanes.
+    let star = ui.canvas.StrokeStyle { width: 1.6, ink: col_grid(), caps: 0u32 }
+    for k in 0..14u64 {
+        let a = k.to_f32() * 0.897 + 0.4
+        let rr = HIGH_R * 1.10 + (k % 4u64).to_f32() * 14.0
+        let p = map_xy(g, rr, a)
+        if p.x > 6.0 && p.x < view_w - 8.0 && p.y > 6.0 && p.y < view_h - 8.0 {
+            c.line(p, ui.canvas.Pt.new(p.x + 2.0, p.y), star)
+        }
+    }
+
+    // Instrument crosshair behind the orbits.
+    let cross = ui.canvas.StrokeStyle {
+        width: 1.0, ink: col_grid(), caps: ui.CAP_DASH, dash_period: 7.0, dash_duty: 0.30,
+    }
+    c.line(ui.canvas.Pt.new(center.x - r_high - 24.0, center.y), ui.canvas.Pt.new(center.x + r_high + 24.0, center.y), cross)
+    c.line(ui.canvas.Pt.new(center.x, center.y - r_high - 16.0), ui.canvas.Pt.new(center.x, center.y + r_high + 16.0), cross)
+
+    // Staging lanes.
+    let low_ring = ui.canvas.StrokeStyle {
+        width: 1.5, ink: ui.Color.srgb(232u8, 178u8, 84u8, 0.58), caps: ui.CAP_DASH, dash_period: 7.0, dash_duty: 0.38,
+    }
+    let high_ring = ui.canvas.StrokeStyle {
+        width: 1.5, ink: ui.Color.srgb(232u8, 220u8, 184u8, 0.46), caps: ui.CAP_DASH, dash_period: 9.0, dash_duty: 0.34,
+    }
+    let station_ring = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.srgb(111u8, 201u8, 170u8, 0.84), caps: 0u32 }
+    c.arc(center, r_low, 0.0, TAU, low_ring)
+    c.arc(center, r_high, 0.0, TAU, high_ring)
+    c.arc(center, r_station, 0.0, TAU, station_ring)
+
+    // Station-keeping ticks and the capture window at angle zero.
+    let tick = ui.canvas.StrokeStyle { width: 1.4, ink: col_border(), caps: 0u32 }
+    for k in 0..12u64 {
+        let a = k.to_f32() * TAU / 12.0
+        let p0 = map_xy(g, STATION_R - 6.0, a)
+        let p1 = map_xy(g, STATION_R + 6.0, a)
+        c.line(p0, p1, tick)
+    }
+    let gate = ui.canvas.StrokeStyle { width: 5.0, ink: ui.Color.srgb(232u8, 178u8, 84u8, 0.88), caps: ui.CAP_ROUND }
+    c.arc(center, r_station, -DOCK_WINDOW, DOCK_WINDOW, gate)
+    let gate_mark = ui.canvas.StrokeStyle { width: 1.5, ink: col_amber(), caps: 0u32 }
+    for k in 0..2u64 {
+        let a = if k == 0u64 { -DOCK_WINDOW } else { DOCK_WINDOW }
+        c.line(map_xy(g, STATION_R - 10.0, a), map_xy(g, STATION_R + 10.0, a), gate_mark)
+    }
+
+    // The planet at the centre of the section.
+    paint_planet(g.cx, g.cy, PLANET_R * g.scale, mut c)
+
+    // Station icon at the fixed angle zero.
+    let st = map_xy(g, STATION_R, 0.0)
+    let array = ui.canvas.StrokeStyle { width: 2.0, ink: col_mint(), caps: 0u32 }
+    let panel = ui.canvas.StrokeStyle { width: 5.0, ink: col_mint(), caps: 0u32 }
+    let hub = ui.canvas.StrokeStyle { width: 6.0, ink: col_amber(), caps: 0u32 }
+    let hub_hi = ui.canvas.StrokeStyle { width: 2.0, ink: col_cream(), caps: 0u32 }
+    c.line(ui.canvas.Pt.new(st.x - 25.0, st.y), ui.canvas.Pt.new(st.x + 25.0, st.y), array)
+    c.line(ui.canvas.Pt.new(st.x - 25.0, st.y - 9.0), ui.canvas.Pt.new(st.x - 25.0, st.y + 9.0), panel)
+    c.line(ui.canvas.Pt.new(st.x + 25.0, st.y - 9.0), ui.canvas.Pt.new(st.x + 25.0, st.y + 9.0), panel)
+    c.line(ui.canvas.Pt.new(st.x, st.y - 11.0), ui.canvas.Pt.new(st.x, st.y + 11.0), hub)
+    c.line(ui.canvas.Pt.new(st.x, st.y - 13.0), ui.canvas.Pt.new(st.x, st.y + 13.0), hub_hi)
+
+    // Empty ports are shown as dim sockets; occupied ports get a ship marker below.
+    let socket = ui.canvas.StrokeStyle { width: 4.0, ink: col_border(), caps: 0u32 }
+    for p in 1..=MAX_PORTS {
+        let port = p.to_u8()
+        if !port_occupied(s, port) {
+            let pp = port_point(g, port)
+            c.line(ui.canvas.Pt.new(pp.x - 3.0, pp.y), ui.canvas.Pt.new(pp.x + 3.0, pp.y), socket)
+        }
+    }
+
+    // Transfer trails, then the ships themselves.
+    let trail = ui.canvas.StrokeStyle {
+        width: 1.2, ink: col_dim(), caps: ui.CAP_DASH, dash_period: 4.0, dash_duty: 0.45,
+    }
+    for i in 0..s.ships.len() {
+        let sh = s.ships[i]
+        if sh.mode == .Transfer || sh.mode == .Departing {
+            let origin_from: Orbit = if sh.mode == .Departing { Orbit.Station } else { sh.transfer_from }
+            let a = map_xy(g, orbit_radius(origin_from), sh.phase)
+            let b = map_xy(g, ship_orbit_radius(sh), sh.phase)
+            c.line(a, b, trail)
+        }
+    }
+    for i in 0..s.ships.len() {
+        let sh = s.ships[i]
+        let p = ship_screen_point(g, sh)
+        if sh.mode != .Docked {
+            let halo = ui.canvas.StrokeStyle {
+                width: 8.0, ink: ui.Color.srgb(8u8, 12u8, 11u8, 0.82), caps: ui.CAP_ROUND,
+            }
+            c.arc(p, 1.0, 0.0, TAU, halo)
+        }
+        paint_ship_marker(p, sh, sh.id == s.selected, mut c)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UI drawing
+// ---------------------------------------------------------------------------
+
+fn mono(size: f32) -> ui.Font {
+    ui.Font.sized(size, ui.FACE_MONO)
+}
+
+fn base_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(col_bg()),
+        color: .Some(col_cream()),
+        font: mono(13.0),
+        corners: .Sharp,
+    }
+}
+
+fn button_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(col_panel_hi()),
+        hover_bg: .Some(ui.Color.srgb(40u8, 62u8, 52u8, 1.0)),
+        pressed_bg: .Some(col_amber()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        hover_border: .Some(col_amber()),
+        pressed_border: .Some(col_amber()),
+        color: .Some(col_cream()),
+        pressed_color: .Some(col_bg()),
+        pad: ui.Insets.xy(11.0, 6.0),
+        font: mono(12.0),
+        corners: .Sharp,
+    }
+}
+
+fn danger_button_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(col_panel_hi()),
+        hover_bg: .Some(ui.Color.srgb(77u8, 46u8, 36u8, 1.0)),
+        pressed_bg: .Some(col_rust()),
+        border_w: 1.0,
+        border: .Some(ui.Color.srgb(101u8, 65u8, 49u8, 1.0)),
+        hover_border: .Some(col_rust()),
+        pressed_border: .Some(col_rust()),
+        color: .Some(col_cream()),
+        pressed_color: .Some(col_bg()),
+        pad: ui.Insets.xy(11.0, 6.0),
+        font: mono(12.0),
+        corners: .Sharp,
+    }
+}
+
+fn draw_start(s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style {
+        pad: ui.Insets.all(16.0),
+        ..base_style()
+    })
+    let title = v.style(ui.Style {
+        font: mono(34.0), color: .Some(col_amber()), ..base_style()
+    })
+    let sub = v.style(ui.Style {
+        font: mono(12.0), color: .Some(col_mint()), ..base_style()
+    })
+    let brief = v.style(ui.Style {
+        font: mono(11.0), color: .Some(col_dim()), ..base_style()
+    })
+    let small = v.style(ui.Style {
+        font: mono(10.0), color: .Some(col_dim()), ..base_style()
+    })
+    let open_btn = v.style(ui.Style {
+        bg: .Some(col_amber()),
+        hover_bg: .Some(col_cream()),
+        pressed_bg: .Some(col_cream()),
+        border_w: 1.0,
+        border: .Some(col_amber()),
+        color: .Some(col_bg()),
+        pressed_color: .Some(col_bg()),
+        pad: ui.Insets.xy(22.0, 9.0),
+        font: mono(14.0),
+        corners: .Sharp,
+    })
+    v.col("boot", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 9.0, style: root }) { mut v =>
+        v.text("form", "FORM OTC-7 / EQUATORIAL SECTOR", small)
+        v.text("title", "ORBITAL TRAFFIC CONTROL", title)
+        v.text("sub", "BD STATION  //  STAGING ORBIT HANDBOOK", sub)
+        v.canvas("hero", ui.Size { w: 680.0, h: 420.0 }) { mut c, _t =>
+            paint_map(s, 680.0, 420.0, mut c)
+        }
+        v.text("brief1", "LIFT TRAFFIC CLIMBS FROM THE PLANET.  INSERTION TRAFFIC DROPS FROM HIGH ORBIT.", brief)
+        v.text("brief2", "RAISE OR LOWER SHIPS BETWEEN STAGING ORBITS.  TIME THE BURN, THEN DOCK INSIDE THE AMBER GATE.", brief)
+        v.text("brief3", "LOW ORBIT IS THE FAST LANE.  HIGH ORBIT IS THE SLOW LANE.  FUEL IS FINITE.", brief)
+        v.button_styled("open", "OPEN SHIFT", open_btn, .Start)
+    }
+}
+
+fn draw_header(s: State, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style {
+        bg: .Some(col_panel()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        pad: ui.Insets.xy(12.0, 4.0),
+        ..base_style()
+    })
+    let logo = v.style(ui.Style { font: mono(20.0), color: .Some(col_amber()), ..base_style() })
+    let title = v.style(ui.Style { font: mono(15.0), color: .Some(col_cream()), ..base_style() })
+    let sub = v.style(ui.Style { font: mono(9.0), color: .Some(col_dim()), ..base_style() })
+    let live = v.style(ui.Style { font: mono(12.0), color: .Some(if s.paused { col_rust() } else { col_mint() }), ..base_style() })
+    let clock = v.style(ui.Style { font: mono(17.0), color: .Some(col_cream()), ..base_style() })
+    let btn_st = v.style(button_style())
+    v.row("hdr", ui.Box { w: .Fill, h: .Fixed(42.0), align: .Center, justify: .SpaceBetween, gap: 10.0, style: bar }) { mut v =>
+        v.row("brand", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+            v.text("logo", "BD//", logo)
+            v.col("titlecol", ui.Box { h: .Hug, gap: 0.0 }) { mut v =>
+                v.text("title", "ORBITAL TRAFFIC CONTROL", title)
+                v.text("sub", "FORM OTC-7 / EQUATORIAL APPROACH / SHIFT 01", sub)
+            }
+        }
+        v.row("right", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+            v.text("live", if s.paused { "|| PAUSED" } else { ">> LIVE" }, live)
+            v.text("clock", fmt_clock(s.shift_time), clock)
+            v.button_styled("pause", if s.paused { "RESUME" } else { "PAUSE" }, btn_st, .Pause)
+        }
+    }
+}
+
+fn draw_map_panel(s: State, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style {
+        bg: .Some(col_panel()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        pad: ui.Insets.all(10.0),
+        ..base_style()
+    })
+    let head = v.style(ui.Style { font: mono(11.0), color: .Some(col_mint()), ..base_style() })
+    let note = v.style(ui.Style { font: mono(10.0), color: .Some(col_dim()), ..base_style() })
+    let key_low = v.style(ui.Style { font: mono(10.0), color: .Some(col_amber()), ..base_style() })
+    let key_station = v.style(ui.Style { font: mono(10.0), color: .Some(col_mint()), ..base_style() })
+    let key_high = v.style(ui.Style { font: mono(10.0), color: .Some(col_dim()), ..base_style() })
+    v.col("map-panel", ui.Box { w: .Fixed(770.0), h: .Fixed(700.0), gap: 6.0, style: panel }) { mut v =>
+        v.row("map-head", ui.Box { w: .Fill, h: .Fixed(20.0), justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("map-title", "ORBITAL SECTION  /  STATION-FIXED FRAME", head)
+            v.text("map-note", "CLICK A MARKER TO SELECT", note)
+        }
+        v.canvas("map", ui.Size { w: MAP_W, h: MAP_H }) { mut c, _t =>
+            paint_map(s, MAP_W, MAP_H, mut c)
+        }
+        v.on_input { move e =>
+            let ex = e.x
+            let ey = e.y
+            let kind = move e.kind
+            match kind {
+                .Down { button, .. } => {
+                    if button == ui.Button.Left {
+                        let id = pick_ship(s, ex, ey)
+                        if id != 0u64 { .Send(.Select { id }) } else { .Pass }
+                    } else { .Pass }
+                }
+                _ => .Pass
+            }
+        }
+        v.row("key", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("key-left", ui.Box { h: .Hug, align: .Center, gap: 14.0 }) { mut v =>
+                v.text("k-low", "LOW  FAST  +160 m/s", key_low)
+                v.text("k-station", "STATION  PORT  0 m/s", key_station)
+                v.text("k-high", "HIGH  SLOW  -180 m/s", key_high)
+            }
+            v.text("k-ship", "AMBER=LIFT  MINT=BURN", note)
+        }
+    }
+}
+
+fn stat_col(label: str, value: str, mut v: ui.View<Msg>) {
+    let num = v.style(ui.Style { font: mono(18.0), color: .Some(col_amber()), ..base_style() })
+    let cap = v.style(ui.Style { font: mono(9.0), color: .Some(col_dim()), ..base_style() })
+    v.col(label, ui.Box { h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+        v.text("num", value, num)
+        v.text("cap", label, cap)
+    }
+}
+
+fn draw_traffic_panel(s: State, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style {
+        bg: .Some(col_panel()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        pad: ui.Insets.xy(9.0, 7.0),
+        ..base_style()
+    })
+    let head = v.style(ui.Style { font: mono(11.0), color: .Some(col_mint()), ..base_style() })
+    let hdr = v.style(ui.Style { font: mono(10.0), color: .Some(col_dim()), ..base_style() })
+    let row = v.style(ui.Style {
+        bg: .Some(col_panel_hi()), hover_bg: .Some(ui.Color.srgb(31u8, 52u8, 43u8, 1.0)),
+        pad: ui.Insets.xy(7.0, 3.0),
+        color: .Some(col_cream()), font: mono(12.0), corners: .Sharp,
+    })
+    let row_sel = v.style(ui.Style {
+        bg: .Some(col_amber()), hover_bg: .Some(col_cream()), pad: ui.Insets.xy(7.0, 3.0),
+        color: .Some(col_bg()), font: mono(12.0), corners: .Sharp,
+    })
+    let row_hi = v.style(ui.Style { font: mono(12.0), color: .Some(col_cream()), ..base_style() })
+    let row_hi_sel = v.style(ui.Style { font: mono(12.0), color: .Some(col_bg()), ..base_style() })
+    let empty = v.style(ui.Style { font: mono(11.0), color: .Some(col_dim()), ..base_style() })
+    v.col("traffic", ui.Box { w: .Fill, h: .Fixed(244.0), gap: 3.0, style: panel }) { mut v =>
+        v.row("traffic-head", ui.Box { w: .Fill, h: .Fixed(15.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("th", "TRAFFIC STRIPS", head)
+            v.text("tn", "${s.ships.len()} IN HAND", hdr)
+        }
+        v.text("cols", row_header(), hdr)
+        if s.ships.len() == 0u64 {
+            v.text("empty", "NO CONTACTS IN THE SECTOR.", empty)
+        }
+        for i in 0..s.ships.len() {
+            let id = s.ships[i].id
+            let selected = id == s.selected
+            let line = ship_row(s.ships[i])
+            let box_style = if selected { row_sel } else { row }
+            let text_style = if selected { row_hi_sel } else { row_hi }
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(25.0), align: .Center, style: box_style }) { mut v =>
+                v.on_click(.Select { id })
+                v.text("strip", line, text_style)
+            }
+        }
+    }
+}
+
+fn draw_selected(s: State, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style {
+        bg: .Some(col_panel()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        pad: ui.Insets.all(10.0),
+        ..base_style()
+    })
+    let head = v.style(ui.Style { font: mono(11.0), color: .Some(col_mint()), ..base_style() })
+    let name_st = v.style(ui.Style { font: mono(17.0), color: .Some(col_amber()), ..base_style() })
+    let line = v.style(ui.Style { font: mono(12.0), color: .Some(col_cream()), ..base_style() })
+    let dim = v.style(ui.Style { font: mono(11.0), color: .Some(col_dim()), ..base_style() })
+    let hint = v.style(ui.Style { font: mono(11.0), color: .Some(col_amber()), ..base_style() })
+    let btn = v.style(button_style())
+    let danger = v.style(danger_button_style())
+    v.col("selected", ui.Box { w: .Fill, h: .Fixed(230.0), gap: 3.0, style: panel }) { mut v =>
+        v.row("sel-head", ui.Box { w: .Fill, h: .Fixed(15.0), justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("sh", "CONTACT STRIP", head)
+            v.text("sn", "FUEL IS FINAL", dim)
+        }
+        let idx = selected_index(s)
+        if idx is .Some(i) {
+            let sh = s.ships[i]
+            let kind_s = if sh.kind == .Surface { "SURFACE LIFT" } else { "INSERTION BURN" }
+            let orbit_s = match sh.mode {
+                .Holding => "${orbit_name(sh.orbit)} / ${orbit_blurb(sh.orbit)}"
+                .Transfer => "IN TRANSFER > ${orbit_name(sh.transfer_to)}"
+                .Docked => "BERTHED / PORT ${if sh.port == 1u8 { "A" } else { "B" }}"
+                .Departing => "OUTBOUND / CLIMBING TO HIGH"
+            }
+            let mode_s = match sh.mode {
+                .Holding => "HOLDING"
+                .Transfer => "TRANSFER"
+                .Docked => "BERTHED"
+                .Departing => "DEPARTING"
+            }
+            let dv = ship_rel_dv(sh)
+            let dv_s = if dv > 0 { "FASTER THAN STATION" } else if dv < 0 { "SLOWER THAN STATION" } else { "MATCHED" }
+            let fuel_s = fuel_bar(sh.fuel)
+            let fuel_i = sh.fuel.to_i64()
+            v.row("sel-name", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                v.text("name", sh.callsign, name_st)
+                v.text("kind", kind_s, dim)
+            }
+            v.text("orbit", "ORBIT   $orbit_s", line)
+            v.text("state", "MODE    $mode_s", line)
+            v.text("fuel", "FUEL    $fuel_i / 70  $fuel_s", line)
+            v.text("dv", "RELdV   ${fmt_mps(dv)} m/s  ($dv_s)", line)
+            let phase_s = if sh.mode == .Docked {
+                "ON PORT"
+            } else if sh.mode == .Holding && sh.orbit == .Station {
+                let deg = (std.f32.abs(wrap_angle(sh.phase)) * 57.2958).to_i64()
+                if std.f32.abs(wrap_angle(sh.phase)) <= DOCK_WINDOW { "IN CAPTURE WINDOW  ($deg deg)" } else { "OFF PORT  ($deg deg)" }
+            } else if sh.mode == .Transfer {
+                "COASTING  ${(sh.transfer_t * 100.0).to_i64()}%"
+            } else if sh.mode == .Departing {
+                "SEPARATING  ${(sh.transfer_t * 100.0).to_i64()}%"
+            } else {
+                "DRIFT ${orbit_drift_label(sh.orbit)}"
+            }
+            v.text("phase", "PHASE   $phase_s", line)
+            let hint_s = action_hint(s, i)
+            v.text("hint", hint_s, hint)
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                if can_raise(s, i) { v.button_styled("raise", "RAISE", btn, .Raise) }
+                if can_lower(s, i) { v.button_styled("lower", "LOWER", btn, .Lower) }
+                if can_dock(s, i) { v.button_styled("dock", "DOCK", btn, .Dock) }
+                if can_undock(s, i) { v.button_styled("undock", "UNDOCK", btn, .Undock) }
+                if can_scrub(s, i) { v.button_styled("scrub", "SCRUB", danger, .Scrub) }
+            }
+        } else {
+            v.text("none", "NO CONTACT SELECTED.", dim)
+            v.text("none2", "SELECT A STRIP OR CLICK A MARKER.", dim)
+        }
+    }
+}
+
+fn action_hint(s: State, i: u64) -> str {
+    let sh = s.ships[i]
+    match sh.mode {
+        .Docked => if sh.fuel >= UNDOCK_COST { "UNDOCK RELEASES THE PORT AND SENDS IT TO HIGH." } else { "NO FUEL TO UNDOCK." }
+        .Departing => "OUTBOUND SHIP WILL CLEAR THE SECTOR AUTOMATICALLY."
+        .Transfer => "TRANSFER IN PROGRESS / WAIT FOR BURN TO FINISH."
+        .Holding => {
+            if sh.orbit == .Low {
+                if can_raise(s, i) { "RAISE TO STATION  //  COST 12 FUEL" } else { "LOW FUEL.  SCRUB RETURNS IT TO PARKING." }
+            } else if sh.orbit == .High {
+                if can_lower(s, i) { "LOWER TO STATION  //  COST 10 FUEL" } else { "LOW FUEL.  SCRUB RETURNS IT TO PARKING." }
+            } else if can_dock(s, i) {
+                "CLEARED TO DOCK  //  1 FUEL + 1 UNDOCK RESERVE"
+            } else if std.f32.abs(wrap_angle(sh.phase)) <= DOCK_WINDOW && free_port(s).is_none() {
+                "NO FREE PORT.  UNDOCK A BERTHED SHIP FIRST."
+            } else if std.f32.abs(wrap_angle(sh.phase)) <= DOCK_WINDOW && sh.fuel < DOCK_COST + UNDOCK_COST {
+                "DOCK NEEDS 2 FUEL (1 BURN + 1 UNDOCK RESERVE)."
+            } else {
+                "DROP LOW TO CATCH UP / RAISE HIGH TO WAIT."
+            }
+        }
+    }
+}
+
+fn draw_log(s: State, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style {
+        bg: .Some(col_panel()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        pad: ui.Insets.xy(9.0, 7.0),
+        ..base_style()
+    })
+    let head = v.style(ui.Style { font: mono(11.0), color: .Some(col_mint()), ..base_style() })
+    let newest = v.style(ui.Style { font: mono(11.0), color: .Some(col_cream()), ..base_style() })
+    let old = v.style(ui.Style { font: mono(11.0), color: .Some(col_dim()), ..base_style() })
+    v.col("log", ui.Box { w: .Fill, h: .Fixed(136.0), gap: 2.0, style: panel }) { mut v =>
+        v.text("log-head", "EVENT TAPE", head)
+        let n = s.log.len()
+        if n > 0u64 { v.text("log0", s.log[n - 1u64], newest) }
+        if n > 1u64 { v.text("log1", s.log[n - 2u64], old) }
+        if n > 2u64 { v.text("log2", s.log[n - 3u64], old) }
+        if n > 3u64 { v.text("log3", s.log[n - 4u64], old) }
+        if n > 4u64 { v.text("log4", s.log[n - 5u64], old) }
+    }
+}
+
+fn draw_side(s: State, mut v: ui.View<Msg>) {
+    let stat_panel = v.style(ui.Style {
+        bg: .Some(col_panel()),
+        border_w: 1.0,
+        border: .Some(col_border()),
+        pad: ui.Insets.xy(10.0, 5.0),
+        ..base_style()
+    })
+    let stat_wrap = v.style(ui.Style { bg: .Some(col_panel()), ..base_style() })
+    v.col("side", ui.Box { w: .Fixed(386.0), h: .Fixed(700.0), gap: 7.0, style: stat_wrap }) { mut v =>
+        v.row("stats", ui.Box { w: .Fill, h: .Fixed(52.0), gap: 7.0 }) { mut v =>
+            v.col("stat-a", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: stat_panel }) { mut v =>
+                stat_col("CONTACTS", "${s.ships.len()}/${MAX_SHIPS}", mut v)
+            }
+            v.col("stat-b", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: stat_panel }) { mut v =>
+                stat_col("PORTS", "${port_count(s)}/${MAX_PORTS}", mut v)
+            }
+            v.col("stat-c", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: stat_panel }) { mut v =>
+                stat_col("SCORE", "${s.score}", mut v)
+            }
+        }
+        draw_traffic_panel(s, mut v)
+        draw_selected(s, mut v)
+        draw_log(s, mut v)
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    if !s.running {
+        draw_start(s, mut v)
+        return
+    }
+    let root = v.style(ui.Style {
+        pad: ui.Insets.all(12.0),
+        ..base_style()
+    })
+    let main = v.style(base_style())
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 7.0, style: root }) { mut v =>
+        draw_header(s, mut v)
+        v.row("main", ui.Box { w: .Fill, h: .Fill, gap: 12.0, justify: .Center, style: main }) { mut v =>
+            draw_map_panel(s, mut v)
+            draw_side(s, mut v)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.run("BD Traffic Control", WIN_W, WIN_H, new_state(), draw, on)
+    }
+}

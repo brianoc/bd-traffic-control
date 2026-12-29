@@ -1,0 +1,40 @@
+# bd-traffic-control agent notes
+
+This is a Blood workspace (`workspace.blood`, members `.` and `web`). Read `README.md` first. The root package `bd_traffic_control` holds the game model, canvas art, desktop UI and tests. `web/` builds `bd_traffic_web` as a Wasm cdylib for the browser host.
+
+## Working agreement
+
+- Use Blood 0.0.25 from `$HOME/.blood/bin` (add it to `PATH` in a fresh shell).
+- Follow the Blood skill: no `let mut`, no trailing semicolons, brace closures, `.Some(x)` / `.None`, `pub` on exported items, `provide` for host effects.
+- Inner loop: edit, then `blood test`. Finish with `blood check`, `blood lint`, and `blood build bd_traffic.main -o bd-traffic-control`.
+- After any game or UI change, also run `web/build_web.sh`; the tailnet build at <https://osprey.gibbon-skink.ts.net:8446/> serves `web/dist` and is not rebuilt by `blood build`.
+- Keep `README.md` current when controls, scoring, lane constants, build steps, or web hosting change.
+- Art is original procedural pixel art. Keep the flat palette, sharp panels, monospaced uppercase labels, and raster planet. The only raster assets are the generated PWA icons under `web/`.
+- Keep `ui.canvas` limits in mind (256 strokes, 128 triangles per canvas). `paint_map` currently uses about 84 strokes; check the headless renderer output if adding many more.
+
+## Current shape
+
+- `main.blood`: orbit model, simulation, messages, UI, canvas painting, `main()`.
+- `main_tests.blood`: domain tests plus a headless draw smoke test.
+- State starts on the title card (`running = false`); the **OPEN SHIFT** button starts the tick loop. `Tick` reschedules itself every 33 ms while running and not paused.
+- Wall-clock time goes through `now_ns(s)`: native uses `std.perf.now_ns()`, while `web/main.blood` sets `state.host_now_ns` from the JS `performance.now()` clock. Do not call `std.perf.now_ns()` directly in the tick path.
+- `paint_map` and `ship_screen_point` share `map_geom`; if map dimensions or lane radii change, map clicks and marker painting stay aligned automatically.
+- `draw_selected`, `draw_traffic_panel`, and `draw_log` use fixed panel heights sized for seven ships on a 1200×780 window. Recheck the screenshot after changing row counts or font sizes.
+
+## Web
+
+- `web/index.html` keeps `#surface` at a logical 1200×780; `web/app.js` scales it with a CSS transform to fit the viewport. Host pointer mapping uses `getBoundingClientRect`, so do not change `#surface` to a fluid width without rechecking map clicks.
+- `web/host.js` and `web/patch_ui_wgsl.py` are copied from the working `blood-racer` web host with its local performance patches: short-deadline timers wait on `requestAnimationFrame`, pointer moves coalesce per frame, canvas DPR is capped at 1.5, and straight shader strokes use an analytic projection. Keep those patches when updating Blood's host.
+- `web/build_web.sh` stages `web/dist`; `web/dist/` is generated and ignored by Git. Do not hand-edit it.
+- On osprey, `bd-traffic-control-web.service` runs `web/serve.py` on `127.0.0.1:8096` with no-cache headers; `tailscale serve --bg --https=8446 http://127.0.0.1:8096` exposes it tailnet-only. The unit is installed at `/etc/systemd/system/bd-traffic-control-web.service`. Never bind the server to `0.0.0.0`.
+- The build host has no browser installed, so web verification is `web/build_web.sh` plus HTTP/MIME checks and the native headless screenshot. A real browser smoke test must be done on a phone or desktop client.
+
+## Headless screenshot
+
+The native window is not available without a display, but the built binary can render a frame:
+
+```sh
+./bd-traffic-control --headless-render /tmp/opencode/bd-main.png --frames 2
+```
+
+The headless runner activates the first button, so this lands on the live board. To inspect the title card, temporarily use a no-op message handler or a preview entry that ignores `.Start`.

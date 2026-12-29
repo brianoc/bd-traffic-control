@@ -1,0 +1,12 @@
+[Unit]
+Description=BD Traffic Control web build static server (loopback behind Tailscale Serve)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /home/ubuntu/bd-traffic-control/web/serve.py
+Restart=always
+User=ubuntu
+Group=ubuntu
+
+[Install]
+WantedBy=multi-user.target
