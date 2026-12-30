@@ -43,7 +43,7 @@ test "all three lanes move prograde in the inertial map frame" {
     assert station > high
     assert high > 0.0
     let s = State { shift_time: 10.0 }
-    assert near(station_angle(s), 3.0, 0.001)
+    assert near(station_angle(s), 10.0 * STATION_RATE, 0.001)
 }
 
 test "only adjacent staging orbits can be reached" {
@@ -58,54 +58,125 @@ test "only adjacent staging orbits can be reached" {
 test "holding ships drift in the station frame" {
     let s = solo(.Surface, .Low, 0.0, 50.0)
     advance(mut s, 1.0)
-    assert near(s.ships[0u64].phase, 0.26, 0.001)
+    assert near(s.ships[0u64].phase, 0.0769, 0.001)
     let h = solo(.Insertion, .High, 0.0, 50.0)
     advance(mut h, 1.0)
-    assert near(h.ships[0u64].phase, -0.15, 0.001)
+    assert near(h.ships[0u64].phase, -0.0297, 0.001)
     let st = solo(.Surface, .Station, 0.4, 50.0)
     advance(mut st, 1.0)
     assert near(st.ships[0u64].phase, 0.4, 0.0001)
 }
 
 test "raising from low burns fuel and can time a station capture" {
-    let s = solo(.Surface, .Low, -0.312, 50.0)
+    let phase0 = -transfer_arrival_phase_delta(.Low, .Station, false)
+    let dur = transfer_duration(.Low, .Station, false)
+    let s = solo(.Surface, .Low, phase0, 50.0)
     assert can_raise(s, 0u64)
     order_raise(mut s, 0u64)
     assert s.ships[0u64].mode == .Transfer
     assert s.ships[0u64].fuel == 38.0
-    advance(mut s, 1.2)
+    assert near(s.ships[0u64].transfer_dur, dur, 0.001)
+    advance(mut s, dur * 0.5)
     assert s.ships[0u64].mode == .Transfer
     assert s.ships[0u64].orbit == .Low
-    advance(mut s, 1.3)
+    advance(mut s, dur * 0.5 + 0.1)
     assert s.ships[0u64].mode == .Holding
     assert s.ships[0u64].orbit == .Station
-    assert near(wrap_angle(s.ships[0u64].phase), 0.0, 0.035)
+    assert near(wrap_angle(s.ships[0u64].phase), 0.0, 0.02)
     assert can_dock(s, 0u64)
 }
 
 test "lowering from high reaches the station faster than it left it" {
-    let s = solo(.Insertion, .High, 0.18, 50.0)
+    let phase0 = -transfer_arrival_phase_delta(.High, .Station, false)
+    let dur = transfer_duration(.High, .Station, false)
+    let s = solo(.Insertion, .High, phase0, 50.0)
     assert can_lower(s, 0u64)
     order_lower(mut s, 0u64)
     assert s.ships[0u64].fuel == 40.0
-    advance(mut s, 2.5)
+    advance(mut s, dur * 0.5)
+    assert s.ships[0u64].mode == .Transfer
+    advance(mut s, dur * 0.5 + 0.1)
     assert s.ships[0u64].mode == .Holding
     assert s.ships[0u64].orbit == .Station
-    assert near(wrap_angle(s.ships[0u64].phase), 0.0, 0.04)
+    assert near(wrap_angle(s.ships[0u64].phase), 0.0, 0.02)
     assert can_dock(s, 0u64)
 }
 
-test "transfers kick at the burns and keep the same net phase" {
-    assert transfer_rel_rate(.Low, .Station, 0.0) > orbit_rate(.Low)
-    assert transfer_rel_rate(.Low, .Station, 1.0) < orbit_rate(.Station)
-    assert transfer_rel_rate(.Station, .High, 0.0) > orbit_rate(.Station)
-    assert transfer_rel_rate(.Station, .High, 1.0) < orbit_rate(.High)
-    assert transfer_rel_rate(.High, .Station, 0.0) < orbit_rate(.High)
-    assert transfer_rel_rate(.High, .Station, 1.0) > orbit_rate(.Station)
-    let low_pair = (orbit_rate(.Low) + orbit_rate(.Station)) * 0.5 * TRANSFER_TIME
-    assert near(transfer_phase_delta(.Low, .Station, TRANSFER_TIME, 1.0), low_pair, 0.0001)
-    let high_pair = (orbit_rate(.High) + orbit_rate(.Station)) * 0.5 * TRANSFER_TIME
-    assert near(transfer_phase_delta(.High, .Station, TRANSFER_TIME, 1.0), high_pair, 0.0001)
+test "transfers follow keplerian half-ellipses between lanes" {
+    let low_dur = transfer_duration(.Low, .Station, false)
+    let high_dur = transfer_duration(.High, .Station, false)
+    assert low_dur > 0.0 && high_dur > low_dur
+    assert near(transfer_radius_at(.Low, .Station, 0.0, false), LOW_R, 0.001)
+    assert near(transfer_radius_at(.Low, .Station, 1.0, false), STATION_R, 0.001)
+    assert near(transfer_radius_at(.High, .Station, 0.0, false), HIGH_R, 0.001)
+    assert near(transfer_radius_at(.High, .Station, 1.0, false), STATION_R, 0.001)
+    assert near(transfer_radius_at(.Low, .Station, 0.5, false), 201.5949, 0.05)
+    let angle0 = 0.4
+    assert near(transfer_inertial_angle(.Low, .Station, angle0, 0.0, false), angle0, 0.001)
+    assert near(
+        std.f32.abs(wrap_angle(transfer_inertial_angle(.Low, .Station, angle0, 1.0, false) - angle0)), PI, 0.001
+    )
+    assert near(
+        std.f32.abs(wrap_angle(transfer_inertial_angle(.High, .Station, angle0, 1.0, false) - angle0)), PI, 0.001
+    )
+    let prev = transfer_inertial_angle(.Low, .Station, angle0, 0.0, false)
+    let last = transfer_inertial_angle(.Low, .Station, angle0, 0.25, false)
+    assert wrap_angle(last - prev) > 0.0
+    assert near(transfer_eccentricity(.Low, .Station, false), (STATION_R - LOW_R) / (STATION_R + LOW_R), 0.001)
+    assert near(
+        transfer_arrival_phase_delta(.Low, .Station, false),
+        wrap_angle(PI - STATION_RATE * low_dur), 0.001
+    )
+}
+
+test "fast transfers trade fuel for shorter high-energy arcs" {
+    let std_low = transfer_duration(.Low, .Station, false)
+    let fast_low = transfer_duration(.Low, .Station, true)
+    let std_high = transfer_duration(.High, .Station, false)
+    let fast_high = transfer_duration(.High, .Station, true)
+    assert fast_low < std_low && fast_high < std_high
+    assert fast_transfer_cost(.Low, .Station) > transfer_cost(.Low, .Station)
+    assert fast_transfer_cost(.High, .Station) > transfer_cost(.High, .Station)
+    assert near(transfer_radius_at(.Low, .Station, 0.0, true), LOW_R, 0.001)
+    assert near(transfer_radius_at(.Low, .Station, 1.0, true), STATION_R, 0.001)
+    assert near(transfer_radius_at(.High, .Station, 0.0, true), HIGH_R, 0.001)
+    assert near(transfer_radius_at(.High, .Station, 1.0, true), STATION_R, 0.001)
+    assert near(transfer_periapsis(.Low, .Station, true), LOW_R, 0.001)
+    assert transfer_apoapsis(.Low, .Station, true) > STATION_R
+    assert near(transfer_apoapsis(.High, .Station, true), HIGH_R, 0.001)
+    assert transfer_periapsis(.High, .Station, true) < STATION_R
+    let angle0 = 0.3
+    assert near(
+        std.f32.abs(wrap_angle(transfer_inertial_angle(.High, .Station, angle0, 1.0, true) - angle0)),
+        FAST_SWEEP, 0.001
+    )
+
+    let s = solo(.Surface, .Low, 0.4, 60.0)
+    s.ships[0u64].fast_burn = true
+    assert can_approach(s, 0u64)
+    order_approach(mut s, 0u64)
+    assert s.ships[0u64].mode == .Approaching && s.ships[0u64].approach_fast
+    assert s.ships[0u64].fuel == 60.0
+    let steps = 0u64
+    while s.ships[0u64].mode == .Approaching && steps < 5000u64 {
+        advance(mut s, 0.05)
+        steps += 1u64
+    }
+    assert s.ships[0u64].mode == .Transfer
+    assert s.ships[0u64].fuel == 60.0 - FAST_LOW_COST
+    advance(mut s, fast_low + 0.1)
+    assert s.ships[0u64].mode == .Holding
+    assert s.ships[0u64].orbit == .Station
+    assert std.f32.abs(wrap_angle(s.ships[0u64].phase)) <= DOCK_WINDOW
+
+    let m = solo(.Surface, .Low, 0.0, 40.0)
+    order_toggle_fast(mut m, 0u64)
+    assert m.ships[0u64].fast_burn
+    assert plan_raise_cost(m, 0u64) == FAST_LOW_COST.to_i64()
+    order_raise(mut m, 0u64)
+    assert m.ships[0u64].mode == .Transfer
+    assert m.ships[0u64].transfer_fast
+    assert m.ships[0u64].fuel == 40.0 - FAST_LOW_COST
 }
 
 test "a ship cannot burn without the fuel for the transfer" {
@@ -118,7 +189,7 @@ test "a ship cannot burn without the fuel for the transfer" {
 }
 
 test "docking needs station orbit, the capture window, a free port and fuel" {
-    let s = solo(.Surface, .Station, 0.10, 10.0)
+    let s = solo(.Surface, .Station, 0.05, 10.0)
     assert can_dock(s, 0u64)
     order_dock(mut s, 0u64)
     assert s.ships[0u64].mode == .Docked
@@ -128,7 +199,7 @@ test "docking needs station orbit, the capture window, a free port and fuel" {
     assert port_count(s) == 1u64
     assert can_undock(s, 0u64)
 
-    let off = solo(.Surface, .Station, 0.9, 10.0)
+    let off = solo(.Surface, .Station, 0.10, 10.0)
     assert !can_dock(off, 0u64)
     order_dock(mut off, 0u64)
     assert off.ships[0u64].mode == .Holding
@@ -166,11 +237,51 @@ test "two ports fill and undocking releases one" {
     assert s.ships[2u64].mode == .Docked
     assert s.ships[2u64].port == 1u8
     s.selected = c
-    advance(mut s, 2.5)
+    advance(mut s, transfer_duration(.Station, .High, false) + 0.1)
     assert s.departed_total == 1u64
     assert s.ships.len() == 2u64
     assert s.score == 420
     assert find_ship(s, a) is .None
+}
+
+test "queued commands chain an orbit change into docking" {
+    let phase0 = -transfer_arrival_phase_delta(.Low, .Station, false)
+    let dur = transfer_duration(.Low, .Station, false)
+    let s = solo(.Surface, .Low, phase0, 40.0)
+    order_raise(mut s, 0u64)
+    assert s.ships[0u64].mode == .Transfer
+    assert can_plan_dock(s, 0u64)
+    order_dock(mut s, 0u64)
+    assert s.ships[0u64].queue.len() == 1u64
+    assert s.ships[0u64].queue[0u64] == .Dock
+    advance(mut s, dur + 0.1)
+    assert s.ships[0u64].mode == .Docked
+    assert s.ships[0u64].fuel == 27.0
+    assert s.ships[0u64].queue.len() == 0u64
+    assert s.docked_total == 1u64 && s.score == 100
+}
+
+test "queued orbit burns execute after the current transfer arrives" {
+    let s = solo(.Surface, .Station, 0.0, 40.0)
+    order_raise(mut s, 0u64)
+    assert s.ships[0u64].mode == .Transfer
+    order_lower(mut s, 0u64)
+    assert s.ships[0u64].queue.len() == 1u64
+    assert s.ships[0u64].queue[0u64] == .Lower
+    advance(mut s, transfer_duration(.Station, .High, false) + 0.1)
+    assert s.ships[0u64].mode == .Transfer
+    assert s.ships[0u64].transfer_from == .High
+    assert s.ships[0u64].transfer_to == .Station
+    assert s.ships[0u64].queue.len() == 0u64
+}
+
+test "docked ships leave the traffic list" {
+    let s = solo(.Surface, .Station, 0.0, 20.0)
+    assert active_ship_count(s) == 1u64
+    order_dock(mut s, 0u64)
+    assert s.ships[0u64].mode == .Docked
+    assert s.ships.len() == 1u64
+    assert active_ship_count(s) == 0u64
 }
 
 test "scrubbing returns a holding ship to parking" {
@@ -185,12 +296,13 @@ test "scrubbing returns a holding ship to parking" {
 test "spawning respects the traffic cap and seeds both directions" {
     let s = State { spawn_timer: 0.0 }
     let mut_i = 0u64
-    while mut_i < 10u64 {
+    while mut_i < 40u64 {
         s.spawn_timer = 0.0
         advance(mut s, 0.01)
         mut_i += 1u64
     }
     assert s.ships.len() == MAX_SHIPS
+    assert active_ship_count(s) == MAX_SHIPS
     s.spawn_timer = 0.0
     advance(mut s, 0.01)
     assert s.ships.len() == MAX_SHIPS
@@ -203,11 +315,100 @@ test "spawning respects the traffic cap and seeds both directions" {
     assert low > 0u64 && high > 0u64
 }
 
+test "approach holds in staging orbit and arrives in the capture window" {
+    let low = solo(.Surface, .Low, 0.6, 50.0)
+    assert can_approach(low, 0u64)
+    assert approach_wait_for(.Low, 0.6, false) > 0.0
+    order_approach(mut low, 0u64)
+    assert low.ships[0u64].mode == .Approaching
+    assert low.ships[0u64].fuel == 50.0
+    let steps = 0u64
+    while low.ships[0u64].mode == .Approaching && steps < 4000u64 {
+        advance(mut low, 0.05)
+        steps += 1u64
+    }
+    assert low.ships[0u64].mode == .Transfer
+    assert low.ships[0u64].transfer_to == .Station
+    assert low.ships[0u64].fuel == 38.0
+    advance(mut low, transfer_duration(.Low, .Station, false) + 0.1)
+    assert low.ships[0u64].mode == .Holding
+    assert low.ships[0u64].orbit == .Station
+    assert std.f32.abs(wrap_angle(low.ships[0u64].phase)) <= DOCK_WINDOW
+    assert can_dock(low, 0u64)
+
+    let high = solo(.Insertion, .High, -0.9, 50.0)
+    assert can_approach(high, 0u64)
+    order_approach(mut high, 0u64)
+    let hsteps = 0u64
+    while high.ships[0u64].mode == .Approaching && hsteps < 5000u64 {
+        advance(mut high, 0.05)
+        hsteps += 1u64
+    }
+    assert high.ships[0u64].mode == .Transfer
+    advance(mut high, transfer_duration(.High, .Station, false) + 0.1)
+    assert high.ships[0u64].mode == .Holding
+    assert high.ships[0u64].orbit == .Station
+    assert std.f32.abs(wrap_angle(high.ships[0u64].phase)) <= DOCK_WINDOW
+}
+
+test "approach accepts a queued dock and follows with auto-docking" {
+    let s = solo(.Surface, .Low, 1.1, 40.0)
+    order_approach(mut s, 0u64)
+    assert can_plan_dock(s, 0u64)
+    order_dock(mut s, 0u64)
+    assert s.ships[0u64].queue.len() == 1u64
+    let steps = 0u64
+    while s.ships[0u64].mode != .Docked && steps < 5000u64 {
+        advance(mut s, 0.05)
+        steps += 1u64
+    }
+    assert s.ships[0u64].mode == .Docked
+    assert s.ships[0u64].fuel == 27.0
+    assert s.ships[0u64].queue.len() == 0u64
+    assert s.docked_total == 1u64 && s.score == 100
+}
+
+test "approach is unavailable on station and can be cancelled" {
+    let st = solo(.Surface, .Station, 0.0, 50.0)
+    assert !can_approach(st, 0u64)
+    let s = solo(.Surface, .Low, 0.2, 50.0)
+    order_approach(mut s, 0u64)
+    assert s.ships[0u64].mode == .Approaching
+    order_cancel_approach(mut s, 0u64)
+    assert s.ships[0u64].mode == .Holding
+    assert s.ships[0u64].approach_wait == 0.0
+    let broke = solo(.Surface, .Low, 0.0, 5.0)
+    assert !can_approach(broke, 0u64)
+}
+
+test "transfer outline matches the simulated orbital ellipse" {
+    let g = map_geom(MAP_W, MAP_H)
+    let p0 = ellipse_point(g, LOW_R, STATION_R, 0.0, 0.0)
+    let r0 = std.f32.hypot(p0.x - g.cx, p0.y - g.cy) / g.scale
+    assert near(r0, STATION_R, 0.01)
+    let ppi = ellipse_point(g, LOW_R, STATION_R, 0.0, PI)
+    let rpi = std.f32.hypot(ppi.x - g.cx, ppi.y - g.cy) / g.scale
+    assert near(rpi, LOW_R, 0.01)
+    let pmid = ellipse_point(g, LOW_R, STATION_R, 0.0, PI * 0.5)
+    let minor = std.f32.abs(g.cy - pmid.y) / g.scale
+    assert near(minor, std.f32.sqrt(LOW_R * STATION_R), 0.01)
+    let p = transfer_map_point(g, .Low, .Station, 0.0, 0.5, false)
+    let rr = std.f32.hypot(p.x - g.cx, p.y - g.cy) / g.scale
+    let aa = std.f32.atan2(g.cy - p.y, p.x - g.cx)
+    assert near(rr, transfer_radius_at(.Low, .Station, 0.5, false), 0.01)
+    assert near(wrap_angle(aa), transfer_inertial_angle(.Low, .Station, 0.0, 0.5, false), 0.001)
+    let pf = transfer_map_point(g, .Low, .Station, 0.0, 0.5, true)
+    let rrf = std.f32.hypot(pf.x - g.cx, pf.y - g.cy) / g.scale
+    let aaf = std.f32.atan2(g.cy - pf.y, pf.x - g.cx)
+    assert near(rrf, transfer_radius_at(.Low, .Station, 0.5, true), 0.01)
+    assert near(wrap_angle(aaf), transfer_inertial_angle(.Low, .Station, 0.0, 0.5, true), 0.001)
+}
+
 test "fuel bar and clock formatting stay terse" {
     assert fuel_bar(0.0) == "[............]"
     assert fuel_bar(MAX_FUEL) == "[############]"
-    assert fmt_mps(160) == "+160"
-    assert fmt_mps(-180) == "-180"
+    assert fmt_mps(85) == "+85"
+    assert fmt_mps(-48) == "-48"
     assert fmt_mps(0) == "0"
     assert fmt_clock(0.0) == "T+ 0:00"
     assert fmt_clock(65.0) == "T+ 1:05"

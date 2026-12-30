@@ -8,17 +8,14 @@ pub const MAP_W: f32 = 750.0
 pub const MAP_H: f32 = 648.0
 
 pub const MAX_PORTS: u64 = 2u64
-pub const MAX_SHIPS: u64 = 7u64
+pub const MAX_SHIPS: u64 = 12u64
+pub const MAX_QUEUE: u64 = 6u64
 pub const MAX_FUEL: f32 = 70.0
-pub const DOCK_WINDOW: f32 = 0.24
+pub const DOCK_WINDOW: f32 = 0.08
 pub const DOCK_COST: f32 = 1.0
 pub const UNDOCK_COST: f32 = 1.0
-pub const TRANSFER_TIME: f32 = 2.4
-/// Fraction of the lane-rate span added as a burn kick at departure and
-/// subtracted before circularizing at arrival.
-pub const TRANSFER_KICK: f32 = 0.25
-pub const SPAWN_MIN: f32 = 7.0
-pub const SPAWN_MAX: f32 = 13.0
+pub const SPAWN_MIN: f32 = 8.0
+pub const SPAWN_MAX: f32 = 14.0
 
 pub const LOW_R: f32 = 150.0
 pub const STATION_R: f32 = 235.0
@@ -26,10 +23,21 @@ pub const HIGH_R: f32 = 320.0
 pub const PLANET_R: f32 = 60.0
 /// Angular velocity of the station in the inertial map frame. All lanes move
 /// prograde; the station-fixed relative rates are `orbit_rate` below.
-pub const STATION_RATE: f32 = 0.30
+pub const STATION_RATE: f32 = 0.08
+/// Gravitational parameter chosen so a circular orbit at STATION_R has
+/// STATION_RATE: MU = STATION_RATE^2 * STATION_R^3. Lane rates and transfer
+/// coast times all follow from the same gravity.
+pub const MU: f32 = 83058.4
+/// Display scaling from physical speed relative to the station to RELdV units.
+pub const DV_SCALE: f32 = 18.0
 
 pub const LOW_COST: f32 = 12.0
 pub const HIGH_COST: f32 = 10.0
+pub const FAST_LOW_COST: f32 = 24.0
+pub const FAST_HIGH_COST: f32 = 20.0
+/// Fast transfers sweep about 125 degrees instead of a 180-degree Hohmann
+/// half-ellipse, using a higher-energy conic and therefore more fuel.
+pub const FAST_SWEEP: f32 = 2.1816616
 
 @derive(Copy, Eq)
 pub enum Orbit {
@@ -47,9 +55,19 @@ pub enum ShipKind {
 @derive(Copy, Eq)
 pub enum Mode {
     Holding
+    Approaching
     Transfer
     Docked
     Departing
+}
+
+@derive(Copy, Eq)
+pub enum Command {
+    Raise
+    Lower
+    RaiseFast
+    LowerFast
+    Dock
 }
 
 @derive(Copy, Eq)
@@ -60,9 +78,13 @@ pub enum Msg {
     Select { id: u64 }
     Raise
     Lower
+    ToggleFast
+    Approach
+    CancelApproach
     Dock
     Undock
     Scrub
+    ClearQueue
 }
 
 pub struct Ship {
@@ -73,11 +95,16 @@ pub struct Ship {
     pub phase: f32
     pub fuel: f32
     pub mode: Mode
+    pub queue: Vec<Command>
     pub transfer_from: Orbit
     pub transfer_to: Orbit
     pub transfer_t: f32
     pub transfer_dur: f32
     pub transfer_angle0: f32
+    pub transfer_fast: bool
+    pub approach_wait: f32
+    pub approach_fast: bool
+    pub fast_burn: bool
     pub port: u8
 }
 
@@ -110,11 +137,6 @@ pub fn wrap_angle(a: f32) -> f32 {
     std.f32.atan2(std.f32.sin(a), std.f32.cos(a))
 }
 
-pub fn smooth01(t: f32) -> f32 {
-    let x = std.f32.clamp(t, 0.0, 1.0)
-    x * x * (3.0 - 2.0 * x)
-}
-
 pub fn orbit_name(o: Orbit) -> str {
     match o {
         .Low => "LOW"
@@ -125,9 +147,9 @@ pub fn orbit_name(o: Orbit) -> str {
 
 pub fn orbit_drift_label(o: Orbit) -> str {
     match o {
-        .Low => "+0.26 RAD/S"
+        .Low => "+0.077 RAD/S"
         .Station => "0.00 RAD/S"
-        .High => "-0.15 RAD/S"
+        .High => "-0.030 RAD/S"
     }
 }
 
@@ -143,22 +165,35 @@ pub fn orbit_radius(o: Orbit) -> f32 {
     }
 }
 
-/// Relative angular velocity in the station-rotating frame, radians per second.
-pub fn orbit_rate(o: Orbit) -> f32 {
+/// Inertial angular rate of a circular orbit at this lane's radius. Every lane
+/// and the station follow the same gravitational parameter `MU`.
+pub fn circular_abs_rate(o: Orbit) -> f32 {
     match o {
-        .Low => 0.26
-        .Station => 0.0
-        .High => -0.15
+        .Station => STATION_RATE
+        _ => {
+            let r = orbit_radius(o)
+            std.f32.sqrt(MU / (r * r * r))
+        }
     }
 }
 
-/// Relative velocity to the station in metres per second.
+/// Relative angular velocity in the station-rotating frame, radians per second.
+pub fn orbit_rate(o: Orbit) -> f32 {
+    circular_abs_rate(o) - STATION_RATE
+}
+
+pub fn station_speed() -> f32 {
+    std.f32.sqrt(MU / STATION_R)
+}
+
+/// Relative velocity to the station in display units.
+pub fn rel_dv_units(speed: f32) -> i64 {
+    let d = (speed - station_speed()) * DV_SCALE
+    if d >= 0.0 { (d + 0.5).to_i64() } else { (d - 0.5).to_i64() }
+}
+
 pub fn orbit_rel_dv(o: Orbit) -> i64 {
-    match o {
-        .Low => 160
-        .Station => 0
-        .High => -180
-    }
+    rel_dv_units(std.f32.sqrt(MU / orbit_radius(o)))
 }
 
 pub fn raise_target(o: Orbit) -> Option<Orbit> {
@@ -183,53 +218,185 @@ pub fn transfer_cost(from: Orbit, to: Orbit) -> f32 {
     if pair_low { LOW_COST } else { HIGH_COST }
 }
 
-pub fn transfer_kick(from: Orbit, to: Orbit) -> f32 {
-    let span = std.f32.abs(orbit_rate(to) - orbit_rate(from))
+pub fn fast_transfer_cost(from: Orbit, to: Orbit) -> f32 {
+    if from == to { return 0.0 }
+    let pair_low = (from == .Low && to == .Station) || (from == .Station && to == .Low)
+    if pair_low { FAST_LOW_COST } else { FAST_HIGH_COST }
+}
+
+pub fn burn_cost(from: Orbit, to: Orbit, fast: bool) -> f32 {
+    if fast { fast_transfer_cost(from, to) } else { transfer_cost(from, to) }
+}
+
+pub fn transfer_sweep(fast: bool) -> f32 {
+    if fast { FAST_SWEEP } else { PI }
+}
+
+pub fn transfer_eccentricity(from: Orbit, to: Orbit, fast: bool) -> f32 {
+    let r_from = orbit_radius(from)
+    let r_to = orbit_radius(to)
+    let c = std.f32.cos(transfer_sweep(fast))
+    if r_to > r_from {
+        (r_to - r_from) / (r_from - r_to * c)
+    } else {
+        (r_from - r_to) / (r_from - r_to * c)
+    }
+}
+
+pub fn transfer_semi_major(from: Orbit, to: Orbit, fast: bool) -> f32 {
+    let e = transfer_eccentricity(from, to, fast)
+    let r_from = orbit_radius(from)
+    if orbit_radius(to) > r_from {
+        r_from / (1.0 - e)
+    } else {
+        r_from / (1.0 + e)
+    }
+}
+
+pub fn transfer_periapsis(from: Orbit, to: Orbit, fast: bool) -> f32 {
+    let a = transfer_semi_major(from, to, fast)
+    let e = transfer_eccentricity(from, to, fast)
+    a * (1.0 - e)
+}
+
+pub fn transfer_apoapsis(from: Orbit, to: Orbit, fast: bool) -> f32 {
+    let a = transfer_semi_major(from, to, fast)
+    let e = transfer_eccentricity(from, to, fast)
+    a * (1.0 + e)
+}
+
+fn transfer_mean_anomaly(a: f32, e: f32, p: f32, nu: f32) -> f32 {
+    let r = p / (1.0 + e * std.f32.cos(nu))
+    let cos_ea = std.f32.clamp((1.0 - r / a) / e, -1.0, 1.0)
+    let ea = std.f32.acos(cos_ea)
+    if std.f32.sin(nu) < 0.0 {
+        ea = TAU - ea
+    }
+    ea - e * std.f32.sin(ea)
+}
+
+fn transfer_mean_span(from: Orbit, to: Orbit, fast: bool) -> (f32, f32) {
+    let a = transfer_semi_major(from, to, fast)
+    let e = transfer_eccentricity(from, to, fast)
+    let p = a * (1.0 - e * e)
+    let sweep = transfer_sweep(fast)
     let outward = orbit_radius(to) > orbit_radius(from)
-    if outward { span * TRANSFER_KICK } else { -span * TRANSFER_KICK }
+    let nu0 = if outward { 0.0 } else { PI }
+    let m0 = transfer_mean_anomaly(a, e, p, nu0)
+    let m1 = transfer_mean_anomaly(a, e, p, nu0 + sweep)
+    let dm = if m1 >= m0 { m1 - m0 } else { m1 - m0 + TAU }
+    (m0, dm)
 }
 
-/// Relative angular rate while coasting between lanes. The ship leaves with a
-/// burn kick in the transfer direction, eases toward the opposite arrival
-/// offset, and circularizes to the destination lane rate on completion.
-pub fn transfer_rel_rate(from: Orbit, to: Orbit, u: f32) -> f32 {
-    let x = std.f32.clamp(u, 0.0, 1.0)
-    let r0 = orbit_rate(from)
-    let r1 = orbit_rate(to)
-    r0 + (r1 - r0) * x + transfer_kick(from, to) * (1.0 - 2.0 * x)
+/// Coast time for the transfer conic, from Kepler's equation.
+pub fn transfer_duration(from: Orbit, to: Orbit, fast: bool) -> f32 {
+    if from == to { return 0.0 }
+    let a = transfer_semi_major(from, to, fast)
+    let (_, dm) = transfer_mean_span(from, to, fast)
+    dm / std.f32.sqrt(MU / (a * a * a))
 }
 
-/// Integral of `transfer_rel_rate` over a transfer of duration `dur`.
-pub fn transfer_phase_delta(from: Orbit, to: Orbit, dur: f32, u: f32) -> f32 {
-    let x = std.f32.clamp(u, 0.0, 1.0)
-    let r0 = orbit_rate(from)
-    let r1 = orbit_rate(to)
-    let kick = transfer_kick(from, to)
-    dur * (r0 * x + 0.5 * (r1 - r0) * x * x + kick * (x - x * x))
+fn solve_kepler(mean: f32, e: f32) -> f32 {
+    let ea = mean
+    for _ in 0..8 {
+        let f = ea - e * std.f32.sin(ea) - mean
+        let fp = 1.0 - e * std.f32.cos(ea)
+        ea -= f / std.f32.max(fp, 0.001)
+    }
+    ea
 }
 
-pub fn transfer_radius_at(from: Orbit, to: Orbit, u: f32) -> f32 {
-    let from_r = orbit_radius(from)
-    let to_r = orbit_radius(to)
-    from_r + (to_r - from_r) * smooth01(u)
+fn transfer_eccentric_anomaly(from: Orbit, to: Orbit, fast: bool, u: f32) -> f32 {
+    let t = std.f32.clamp(u, 0.0, 1.0)
+    let e = transfer_eccentricity(from, to, fast)
+    let (m0, dm) = transfer_mean_span(from, to, fast)
+    solve_kepler(m0 + dm * t, e)
 }
 
-pub fn transfer_rel_dv(from: Orbit, to: Orbit, u: f32) -> i64 {
-    let x = std.f32.clamp(u, 0.0, 1.0)
-    let a = orbit_rel_dv(from).to_f32()
-    let b = orbit_rel_dv(to).to_f32()
-    let outward = orbit_radius(to) > orbit_radius(from)
-    let span = std.f32.abs(b - a) * TRANSFER_KICK
-    let kick = if outward { span } else { -span }
-    (a + (b - a) * x + kick * (1.0 - 2.0 * x)).to_i64()
+pub fn transfer_radius_at(from: Orbit, to: Orbit, u: f32, fast: bool) -> f32 {
+    let t = std.f32.clamp(u, 0.0, 1.0)
+    if t <= 0.0 { return orbit_radius(from) }
+    if t >= 1.0 { return orbit_radius(to) }
+    let e = transfer_eccentricity(from, to, fast)
+    let ea = transfer_eccentric_anomaly(from, to, fast, t)
+    transfer_semi_major(from, to, fast) * (1.0 - e * std.f32.cos(ea))
+}
+
+/// Direction of the transfer ellipse's periapsis. An outward transfer departs
+/// from periapsis; an inward transfer departs from apoapsis.
+pub fn transfer_peri_axis(from: Orbit, to: Orbit, angle0: f32) -> f32 {
+    if orbit_radius(to) > orbit_radius(from) {
+        angle0
+    } else {
+        wrap_angle(angle0 + PI)
+    }
+}
+
+/// Position in the orbital plane with the planet at the origin.
+pub fn transfer_local_xy(from: Orbit, to: Orbit, angle0: f32, u: f32, fast: bool) -> (f32, f32) {
+    let t = std.f32.clamp(u, 0.0, 1.0)
+    let sweep = transfer_sweep(fast)
+    if t <= 0.0 {
+        let r = orbit_radius(from)
+        return (r * std.f32.cos(angle0), r * std.f32.sin(angle0))
+    }
+    if t >= 1.0 {
+        let r = orbit_radius(to)
+        let arrival = wrap_angle(angle0 + sweep)
+        return (r * std.f32.cos(arrival), r * std.f32.sin(arrival))
+    }
+    let e = transfer_eccentricity(from, to, fast)
+    let ea = transfer_eccentric_anomaly(from, to, fast, t)
+    let a = transfer_semi_major(from, to, fast)
+    let b = a * std.f32.sqrt(std.f32.max(0.0, 1.0 - e * e))
+    let lx = a * (std.f32.cos(ea) - e)
+    let ly = b * std.f32.sin(ea)
+    let axis = transfer_peri_axis(from, to, angle0)
+    let ca = std.f32.cos(axis)
+    let sn = std.f32.sin(axis)
+    (lx * ca - ly * sn, lx * sn + ly * ca)
+}
+
+pub fn transfer_inertial_angle(from: Orbit, to: Orbit, angle0: f32, u: f32, fast: bool) -> f32 {
+    let (px, py) = transfer_local_xy(from, to, angle0, u, fast)
+    wrap_angle(std.f32.atan2(py, px))
+}
+
+/// Relative phase gained from burn start to station arrival. The ship advances
+/// by the transfer sweep in the inertial frame while the station advances at
+/// `STATION_RATE`.
+pub fn transfer_arrival_phase_delta(from: Orbit, to: Orbit, fast: bool) -> f32 {
+    wrap_angle(transfer_sweep(fast) - STATION_RATE * transfer_duration(from, to, fast))
+}
+
+/// Wait before a ship on a staging lane should burn so its transfer reaches
+/// the station inside the capture window.
+pub fn approach_wait_for(orbit: Orbit, phase: f32, fast: bool) -> f32 {
+    let rate = orbit_rate(orbit)
+    if rate == 0.0 { return 0.0 }
+    let delta = transfer_arrival_phase_delta(orbit, .Station, fast)
+    let target = wrap_angle(-(phase + delta))
+    let period = TAU / std.f32.abs(rate)
+    let wait = target / rate
+    if wait < 0.0 { wait += period }
+    if wait >= period { wait -= period }
+    std.f32.max(0.0, wait)
+}
+
+pub fn transfer_rel_dv(from: Orbit, to: Orbit, u: f32, fast: bool) -> i64 {
+    let r = transfer_radius_at(from, to, u, fast)
+    let a = transfer_semi_major(from, to, fast)
+    let v2 = MU * (2.0 / r - 1.0 / a)
+    rel_dv_units(std.f32.sqrt(std.f32.max(0.0, v2)))
 }
 
 pub fn ship_orbit_radius(sh: Ship) -> f32 {
     match sh.mode {
         .Docked => orbit_radius(.Station)
         .Holding => orbit_radius(sh.orbit)
-        .Transfer => transfer_radius_at(sh.transfer_from, sh.transfer_to, sh.transfer_t)
-        .Departing => transfer_radius_at(.Station, .High, sh.transfer_t)
+        .Approaching => orbit_radius(sh.orbit)
+        .Transfer => transfer_radius_at(sh.transfer_from, sh.transfer_to, sh.transfer_t, sh.transfer_fast)
+        .Departing => transfer_radius_at(.Station, .High, sh.transfer_t, false)
     }
 }
 
@@ -237,8 +404,9 @@ pub fn ship_rel_dv(sh: Ship) -> i64 {
     match sh.mode {
         .Docked => 0
         .Holding => orbit_rel_dv(sh.orbit)
-        .Transfer => transfer_rel_dv(sh.transfer_from, sh.transfer_to, sh.transfer_t)
-        .Departing => transfer_rel_dv(.Station, .High, sh.transfer_t)
+        .Approaching => orbit_rel_dv(sh.orbit)
+        .Transfer => transfer_rel_dv(sh.transfer_from, sh.transfer_to, sh.transfer_t, sh.transfer_fast)
+        .Departing => transfer_rel_dv(.Station, .High, sh.transfer_t, false)
     }
 }
 
@@ -295,6 +463,15 @@ pub fn port_count(s: State) -> u64 {
     n
 }
 
+/// Contacts still listed in traffic strips; berthed ships live at the ports.
+pub fn active_ship_count(s: State) -> u64 {
+    let n = 0u64
+    for i in 0..s.ships.len() {
+        if s.ships[i].mode != .Docked { n += 1u64 }
+    }
+    n
+}
+
 pub fn add_ship(mut s: State, kind: ShipKind, orbit: Orbit, phase: f32, fuel: f32) -> u64 {
     let id = s.next_id
     s.next_id += 1u64
@@ -311,11 +488,16 @@ pub fn add_ship(mut s: State, kind: ShipKind, orbit: Orbit, phase: f32, fuel: f3
         phase: wrap_angle(phase)
         fuel
         mode: .Holding
+        queue: []
         transfer_from: orbit
         transfer_to: orbit
         transfer_t: 0.0
-        transfer_dur: TRANSFER_TIME
+        transfer_dur: transfer_duration(.Station, .High, false)
         transfer_angle0: 0.0
+        transfer_fast: false
+        approach_wait: 0.0
+        approach_fast: false
+        fast_burn: false
         port: 0u8
     })
     id
@@ -351,7 +533,7 @@ pub fn seed_shift(mut s: State) {
     let _ = add_ship(mut s, .Surface, .Low, 2.75, 54.0)
     s.selected = a
     s.next_id = 4u64
-    s.spawn_timer = 5.0
+    s.spawn_timer = 8.0
     push_log(mut s, "ORBITAL TRAFFIC CONTROL ONLINE")
     push_log(mut s, "STATION HOLDING / TWO PORTS OPEN")
 }
@@ -360,6 +542,149 @@ pub fn new_state() -> State {
     let s = State {}
     seed_shift(mut s)
     s
+}
+
+pub fn queue_contains_dock(sh: Ship) -> bool {
+    for i in 0..sh.queue.len() {
+        if sh.queue[i] == .Dock { return true }
+    }
+    false
+}
+
+/// Orbit a ship will be holding after its current transfer and queued burns.
+pub fn planned_orbit(sh: Ship) -> Option<Orbit> {
+    if sh.mode == .Docked || sh.mode == .Departing { return .None }
+    let o = match sh.mode {
+        .Holding => sh.orbit
+        .Approaching => Orbit.Station
+        _ => sh.transfer_to
+    }
+    for k in 0..sh.queue.len() {
+        match sh.queue[k] {
+            .Raise => {
+                if raise_target(o) is .Some(to) { o = to } else { return .None }
+            }
+            .RaiseFast => {
+                if raise_target(o) is .Some(to) { o = to } else { return .None }
+            }
+            .Lower => {
+                if lower_target(o) is .Some(to) { o = to } else { return .None }
+            }
+            .LowerFast => {
+                if lower_target(o) is .Some(to) { o = to } else { return .None }
+            }
+            .Dock => {
+                if o != .Station { return .None }
+                return .Some(.Station)
+            }
+        }
+    }
+    .Some(o)
+}
+
+/// Fuel left after paying for every queued burn.
+pub fn planned_fuel(sh: Ship) -> f32 {
+    if sh.mode == .Docked || sh.mode == .Departing { return sh.fuel }
+    let f = if sh.mode == .Approaching {
+        sh.fuel - burn_cost(sh.orbit, .Station, sh.approach_fast)
+    } else {
+        sh.fuel
+    }
+    let o = match sh.mode {
+        .Holding => sh.orbit
+        .Approaching => Orbit.Station
+        _ => sh.transfer_to
+    }
+    for k in 0..sh.queue.len() {
+        match sh.queue[k] {
+            .Raise => {
+                if raise_target(o) is .Some(to) {
+                    f -= transfer_cost(o, to)
+                    o = to
+                }
+            }
+            .Lower => {
+                if lower_target(o) is .Some(to) {
+                    f -= transfer_cost(o, to)
+                    o = to
+                }
+            }
+            .RaiseFast => {
+                if raise_target(o) is .Some(to) {
+                    f -= fast_transfer_cost(o, to)
+                    o = to
+                }
+            }
+            .LowerFast => {
+                if lower_target(o) is .Some(to) {
+                    f -= fast_transfer_cost(o, to)
+                    o = to
+                }
+            }
+            .Dock => {}
+        }
+    }
+    f
+}
+
+pub fn plan_raise_cost(s: State, i: u64) -> i64 {
+    let sh = s.ships[i]
+    let orbit = planned_orbit(sh)
+    if orbit is .Some(from) {
+        if raise_target(from) is .Some(to) { return burn_cost(from, to, sh.fast_burn).to_i64() }
+    }
+    0i64
+}
+
+pub fn plan_lower_cost(s: State, i: u64) -> i64 {
+    let sh = s.ships[i]
+    let orbit = planned_orbit(sh)
+    if orbit is .Some(from) {
+        if lower_target(from) is .Some(to) { return burn_cost(from, to, sh.fast_burn).to_i64() }
+    }
+    0i64
+}
+
+pub fn can_plan_raise(s: State, i: u64) -> bool {
+    let sh = s.ships[i]
+    if sh.mode == .Docked || sh.mode == .Departing || sh.mode == .Approaching { return false }
+    if queue_contains_dock(sh) { return false }
+    let orbit = planned_orbit(sh)
+    if orbit is .Some(from) {
+        if raise_target(from) is .Some(to) {
+            return planned_fuel(sh) >= burn_cost(from, to, sh.fast_burn)
+        }
+    }
+    false
+}
+
+pub fn can_plan_lower(s: State, i: u64) -> bool {
+    let sh = s.ships[i]
+    if sh.mode == .Docked || sh.mode == .Departing || sh.mode == .Approaching { return false }
+    if queue_contains_dock(sh) { return false }
+    let orbit = planned_orbit(sh)
+    if orbit is .Some(from) {
+        if lower_target(from) is .Some(to) {
+            return planned_fuel(sh) >= burn_cost(from, to, sh.fast_burn)
+        }
+    }
+    false
+}
+
+/// Whether a dock order can be queued after the currently planned moves.
+/// A full port is fine: the queued dock waits for a berth to open.
+pub fn can_plan_dock(s: State, i: u64) -> bool {
+    let sh = s.ships[i]
+    if queue_contains_dock(sh) { return false }
+    if planned_fuel(sh) < DOCK_COST + UNDOCK_COST { return false }
+    let orbit = planned_orbit(sh)
+    if orbit is .Some(o) && o == .Station {
+        if sh.mode == .Holding {
+            return std.f32.abs(wrap_angle(sh.phase)) <= DOCK_WINDOW
+        }
+        return true
+    }
+    false
 }
 
 pub fn can_raise(s: State, i: u64) -> bool {
@@ -376,6 +701,36 @@ pub fn can_lower(s: State, i: u64) -> bool {
     if target is .Some(to) { s.ships[i].fuel >= transfer_cost(from, to) } else { false }
 }
 
+pub fn can_raise_fast(s: State, i: u64) -> bool {
+    if s.ships[i].mode != .Holding { return false }
+    let from = s.ships[i].orbit
+    let target = raise_target(from)
+    if target is .Some(to) { s.ships[i].fuel >= fast_transfer_cost(from, to) } else { false }
+}
+
+pub fn can_lower_fast(s: State, i: u64) -> bool {
+    if s.ships[i].mode != .Holding { return false }
+    let from = s.ships[i].orbit
+    let target = lower_target(from)
+    if target is .Some(to) { s.ships[i].fuel >= fast_transfer_cost(from, to) } else { false }
+}
+
+pub fn can_approach(s: State, i: u64) -> bool {
+    let sh = s.ships[i]
+    if sh.mode != .Holding { return false }
+    if sh.orbit != .Low && sh.orbit != .High { return false }
+    sh.fuel >= burn_cost(sh.orbit, .Station, sh.fast_burn)
+}
+
+pub fn can_toggle_fast(s: State, i: u64) -> bool {
+    let sh = s.ships[i]
+    sh.mode == .Holding || sh.mode == .Transfer
+}
+
+pub fn can_cancel_approach(s: State, i: u64) -> bool {
+    s.ships[i].mode == .Approaching
+}
+
 pub fn can_dock(s: State, i: u64) -> bool {
     if s.ships[i].mode != .Holding { return false }
     if s.ships[i].orbit != .Station { return false }
@@ -389,10 +744,35 @@ pub fn can_undock(s: State, i: u64) -> bool {
 }
 
 pub fn can_scrub(s: State, i: u64) -> bool {
-    s.ships[i].mode == .Holding
+    s.ships[i].mode == .Holding || s.ships[i].mode == .Approaching
 }
 
-pub fn order_raise(mut s: State, i: u64) {
+fn pop_queue(mut s: State, i: u64) {
+    let _ = s.ships[i].queue.remove(0u64) ?? .Raise
+}
+
+fn begin_transfer(mut s: State, i: u64, from: Orbit, to: Orbit, fast: bool) {
+    let name = s.ships[i].callsign.clone()
+    let cost = burn_cost(from, to, fast)
+    let cost_i = cost.to_i64()
+    let angle0 = wrap_angle(station_angle(s) + s.ships[i].phase)
+    s.ships[i].fuel -= cost
+    s.ships[i].mode = .Transfer
+    s.ships[i].transfer_from = from
+    s.ships[i].transfer_to = to
+    s.ships[i].transfer_t = 0.0
+    s.ships[i].transfer_dur = transfer_duration(from, to, fast)
+    s.ships[i].transfer_angle0 = angle0
+    s.ships[i].transfer_fast = fast
+    s.ships[i].approach_wait = 0.0
+    if fast {
+        push_log(mut s, "FAST BURN: $name ${orbit_name(from)} > ${orbit_name(to)}  -$cost_i fuel")
+    } else {
+        push_log(mut s, "BURN: $name ${orbit_name(from)} > ${orbit_name(to)}  -$cost_i fuel")
+    }
+}
+
+fn start_raise(mut s: State, i: u64) {
     let name = s.ships[i].callsign.clone()
     if !can_raise(s, i) {
         push_log(mut s, "HOLD: $name cannot raise")
@@ -400,20 +780,10 @@ pub fn order_raise(mut s: State, i: u64) {
     }
     let from = s.ships[i].orbit
     let to = raise_target(from) ?? .Station
-    let cost = transfer_cost(from, to)
-    let cost_i = cost.to_i64()
-    let angle0 = wrap_angle(station_angle(s) + s.ships[i].phase)
-    s.ships[i].fuel -= cost
-    s.ships[i].mode = .Transfer
-    s.ships[i].transfer_from = from
-    s.ships[i].transfer_to = to
-    s.ships[i].transfer_t = 0.0
-    s.ships[i].transfer_dur = TRANSFER_TIME
-    s.ships[i].transfer_angle0 = angle0
-    push_log(mut s, "BURN: $name ${orbit_name(from)} > ${orbit_name(to)}  -$cost_i fuel")
+    begin_transfer(mut s, i, from, to, false)
 }
 
-pub fn order_lower(mut s: State, i: u64) {
+fn start_lower(mut s: State, i: u64) {
     let name = s.ships[i].callsign.clone()
     if !can_lower(s, i) {
         push_log(mut s, "HOLD: $name cannot lower")
@@ -421,20 +791,32 @@ pub fn order_lower(mut s: State, i: u64) {
     }
     let from = s.ships[i].orbit
     let to = lower_target(from) ?? .Station
-    let cost = transfer_cost(from, to)
-    let cost_i = cost.to_i64()
-    let angle0 = wrap_angle(station_angle(s) + s.ships[i].phase)
-    s.ships[i].fuel -= cost
-    s.ships[i].mode = .Transfer
-    s.ships[i].transfer_from = from
-    s.ships[i].transfer_to = to
-    s.ships[i].transfer_t = 0.0
-    s.ships[i].transfer_dur = TRANSFER_TIME
-    s.ships[i].transfer_angle0 = angle0
-    push_log(mut s, "BURN: $name ${orbit_name(from)} > ${orbit_name(to)}  -$cost_i fuel")
+    begin_transfer(mut s, i, from, to, false)
 }
 
-pub fn order_dock(mut s: State, i: u64) {
+fn start_raise_fast(mut s: State, i: u64) {
+    let name = s.ships[i].callsign.clone()
+    if !can_raise_fast(s, i) {
+        push_log(mut s, "HOLD: $name cannot fast raise")
+        return
+    }
+    let from = s.ships[i].orbit
+    let to = raise_target(from) ?? .Station
+    begin_transfer(mut s, i, from, to, true)
+}
+
+fn start_lower_fast(mut s: State, i: u64) {
+    let name = s.ships[i].callsign.clone()
+    if !can_lower_fast(s, i) {
+        push_log(mut s, "HOLD: $name cannot fast lower")
+        return
+    }
+    let from = s.ships[i].orbit
+    let to = lower_target(from) ?? .Station
+    begin_transfer(mut s, i, from, to, true)
+}
+
+fn start_dock(mut s: State, i: u64) {
     let name = s.ships[i].callsign.clone()
     if !can_dock(s, i) {
         push_log(mut s, "HOLD: $name not cleared to dock")
@@ -446,10 +828,139 @@ pub fn order_dock(mut s: State, i: u64) {
     s.ships[i].orbit = .Station
     s.ships[i].phase = 0.0
     s.ships[i].port = port
+    s.ships[i].queue.clear()
     s.docked_total += 1u64
     s.score += 100
     let p = if port == 1u8 { "A" } else { "B" }
     push_log(mut s, "DOCKED: $name on port $p")
+}
+
+pub fn run_queue(mut s: State, i: u64) {
+    while s.ships[i].mode == .Holding && s.ships[i].queue.len() > 0u64 {
+        let cmd = s.ships[i].queue[0u64]
+        let name = s.ships[i].callsign.clone()
+        match cmd {
+            .Raise => {
+                pop_queue(mut s, i)
+                if can_raise(s, i) {
+                    start_raise(mut s, i)
+                } else {
+                    push_log(mut s, "HOLD: $name cannot raise")
+                }
+            }
+            .Lower => {
+                pop_queue(mut s, i)
+                if can_lower(s, i) {
+                    start_lower(mut s, i)
+                } else {
+                    push_log(mut s, "HOLD: $name cannot lower")
+                }
+            }
+            .RaiseFast => {
+                pop_queue(mut s, i)
+                if can_raise_fast(s, i) {
+                    start_raise_fast(mut s, i)
+                } else {
+                    push_log(mut s, "HOLD: $name cannot fast raise")
+                }
+            }
+            .LowerFast => {
+                pop_queue(mut s, i)
+                if can_lower_fast(s, i) {
+                    start_lower_fast(mut s, i)
+                } else {
+                    push_log(mut s, "HOLD: $name cannot fast lower")
+                }
+            }
+            .Dock => {
+                if can_dock(s, i) {
+                    pop_queue(mut s, i)
+                    start_dock(mut s, i)
+                } else {
+                    let orbit = s.ships[i].orbit
+                    let phase = s.ships[i].phase
+                    let fuel = s.ships[i].fuel
+                    let in_window = orbit == .Station && std.f32.abs(wrap_angle(phase)) <= DOCK_WINDOW
+                    let enough = fuel >= DOCK_COST + UNDOCK_COST
+                    if in_window && enough && free_port(s).is_none() {
+                        return
+                    }
+                    pop_queue(mut s, i)
+                    push_log(mut s, "HOLD: $name not cleared to dock")
+                }
+            }
+        }
+    }
+}
+
+pub fn enqueue_command(mut s: State, i: u64, cmd: Command) {
+    if s.ships[i].queue.len() >= MAX_QUEUE {
+        let name = s.ships[i].callsign.clone()
+        push_log(mut s, "QUEUE FULL: $name")
+        return
+    }
+    s.ships[i].queue.push(cmd)
+    run_queue(mut s, i)
+}
+
+pub fn order_raise(mut s: State, i: u64) {
+    if s.ships[i].fast_burn {
+        enqueue_command(mut s, i, .RaiseFast)
+    } else {
+        enqueue_command(mut s, i, .Raise)
+    }
+}
+
+pub fn order_lower(mut s: State, i: u64) {
+    if s.ships[i].fast_burn {
+        enqueue_command(mut s, i, .LowerFast)
+    } else {
+        enqueue_command(mut s, i, .Lower)
+    }
+}
+
+pub fn order_toggle_fast(mut s: State, i: u64) {
+    if !can_toggle_fast(s, i) { return }
+    let name = s.ships[i].callsign.clone()
+    s.ships[i].fast_burn = !s.ships[i].fast_burn
+    if s.ships[i].fast_burn {
+        push_log(mut s, "BURN MODE: $name FAST")
+    } else {
+        push_log(mut s, "BURN MODE: $name STANDARD")
+    }
+}
+
+pub fn order_approach(mut s: State, i: u64) {
+    let name = s.ships[i].callsign.clone()
+    if !can_approach(s, i) {
+        push_log(mut s, "HOLD: $name cannot begin approach")
+        return
+    }
+    let orbit = s.ships[i].orbit
+    let fast = s.ships[i].fast_burn
+    s.ships[i].mode = .Approaching
+    s.ships[i].approach_fast = fast
+    s.ships[i].approach_wait = approach_wait_for(orbit, s.ships[i].phase, fast)
+    if fast {
+        push_log(mut s, "FAST APPROACH: $name holding on ${orbit_name(orbit)}")
+    } else {
+        push_log(mut s, "APPROACH: $name holding on ${orbit_name(orbit)}")
+    }
+}
+
+pub fn order_cancel_approach(mut s: State, i: u64) {
+    if !can_cancel_approach(s, i) { return }
+    let name = s.ships[i].callsign.clone()
+    let orbit = s.ships[i].orbit
+    s.ships[i].mode = .Holding
+    s.ships[i].approach_wait = 0.0
+    s.ships[i].approach_fast = false
+    s.ships[i].queue.clear()
+    push_log(mut s, "APPROACH CANCELLED: $name on ${orbit_name(orbit)}")
+}
+
+pub fn order_dock(mut s: State, i: u64) {
+    enqueue_command(mut s, i, .Dock)
 }
 
 pub fn order_undock(mut s: State, i: u64) {
@@ -466,8 +977,9 @@ pub fn order_undock(mut s: State, i: u64) {
     s.ships[i].transfer_from = .Station
     s.ships[i].transfer_to = .High
     s.ships[i].transfer_t = 0.0
-    s.ships[i].transfer_dur = TRANSFER_TIME
+    s.ships[i].transfer_dur = transfer_duration(.Station, .High, false)
     s.ships[i].transfer_angle0 = angle0
+    s.ships[i].transfer_fast = false
     push_log(mut s, "UNDOCK: $name released to HIGH")
 }
 
@@ -493,7 +1005,7 @@ pub fn advance(mut s: State, dt: f32) {
 
     s.spawn_timer -= dt
     if s.spawn_timer <= 0.0 {
-        if s.ships.len() < MAX_SHIPS {
+        if active_ship_count(s) < MAX_SHIPS {
             spawn_ship(mut s)
             s.spawn_timer = SPAWN_MIN + next_unit(mut s) * (SPAWN_MAX - SPAWN_MIN)
         } else {
@@ -508,9 +1020,25 @@ pub fn advance(mut s: State, dt: f32) {
         if mode == .Docked {
             continue
         }
-        if mode == .Holding {
+        if mode == .Holding || mode == .Approaching {
             let o = s.ships[mut_i].orbit
             s.ships[mut_i].phase = wrap_angle(s.ships[mut_i].phase + orbit_rate(o) * dt)
+            if mode == .Approaching {
+                s.ships[mut_i].approach_wait -= dt
+                if s.ships[mut_i].approach_wait <= 0.0 {
+                    let fast = s.ships[mut_i].approach_fast
+                    let cost = burn_cost(o, .Station, fast)
+                    if s.ships[mut_i].fuel >= cost {
+                        begin_transfer(mut s, mut_i, o, .Station, fast)
+                    } else {
+                        s.ships[mut_i].mode = .Holding
+                        s.ships[mut_i].approach_wait = 0.0
+                        s.ships[mut_i].approach_fast = false
+                        let name = s.ships[mut_i].callsign.clone()
+                        push_log(mut s, "HOLD: $name cannot begin approach")
+                    }
+                }
+            }
             continue
         }
 
@@ -522,10 +1050,10 @@ pub fn advance(mut s: State, dt: f32) {
         } else {
             (s.ships[mut_i].transfer_from, s.ships[mut_i].transfer_to)
         }
-        let rate0 = transfer_rel_rate(from, to, t0)
-        let rate1 = transfer_rel_rate(from, to, t1)
-        let elapsed = (t1 - t0) * dur
-        s.ships[mut_i].phase = wrap_angle(s.ships[mut_i].phase + (rate0 + rate1) * 0.5 * elapsed)
+        let fast = if mode == .Departing { false } else { s.ships[mut_i].transfer_fast }
+        let angle0 = s.ships[mut_i].transfer_angle0
+        let inertial = transfer_inertial_angle(from, to, angle0, t1, fast)
+        s.ships[mut_i].phase = wrap_angle(inertial - station_angle(s))
         s.ships[mut_i].transfer_t = t1
 
         if t1 >= 1.0 {
@@ -540,7 +1068,13 @@ pub fn advance(mut s: State, dt: f32) {
                 s.ships[mut_i].orbit = to
                 let name = s.ships[mut_i].callsign.clone()
                 push_log(mut s, "ARRIVED: $name on ${orbit_name(to)}")
+                run_queue(mut s, mut_i)
             }
+        }
+    }
+    for i in 0..s.ships.len() {
+        if s.ships[i].mode == .Holding && s.ships[i].queue.len() > 0u64 {
+            run_queue(mut s, i)
         }
     }
     ensure_selection(mut s)
@@ -602,6 +1136,18 @@ pub fn apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let idx = selected_index(s)
             if idx is .Some(i) { order_lower(mut s, i) }
         }
+        .ToggleFast => {
+            let idx = selected_index(s)
+            if idx is .Some(i) { order_toggle_fast(mut s, i) }
+        }
+        .Approach => {
+            let idx = selected_index(s)
+            if idx is .Some(i) { order_approach(mut s, i) }
+        }
+        .CancelApproach => {
+            let idx = selected_index(s)
+            if idx is .Some(i) { order_cancel_approach(mut s, i) }
+        }
         .Dock => {
             let idx = selected_index(s)
             if idx is .Some(i) { order_dock(mut s, i) }
@@ -613,6 +1159,16 @@ pub fn apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Scrub => {
             let idx = selected_index(s)
             if idx is .Some(i) { order_scrub(mut s, i) }
+        }
+        .ClearQueue => {
+            let idx = selected_index(s)
+            if idx is .Some(i) {
+                if s.ships[i].queue.len() > 0u64 {
+                    let name = s.ships[i].callsign.clone()
+                    s.ships[i].queue.clear()
+                    push_log(mut s, "QUEUE CLEARED: $name")
+                }
+            }
         }
     }
 }
@@ -667,6 +1223,7 @@ pub fn fuel_bar(fuel: f32) -> str {
 pub fn ship_orbit_tag(sh: Ship) -> str {
     match sh.mode {
         .Holding => orbit_name(sh.orbit).clone()
+        .Approaching => "> STATION"
         .Transfer => "> ${orbit_name(sh.transfer_to)}"
         .Docked => if sh.port == 1u8 { "PORT-A" } else { "PORT-B" }
         .Departing => "DEPART"
@@ -687,6 +1244,25 @@ pub fn row_header() -> str {
     let c = pad_left("FUEL", 4)
     let d = pad_left("RELdV", 7)
     "$a$b$c $d"
+}
+
+pub fn command_label(cmd: Command) -> str {
+    match cmd {
+        .Raise => "RAISE"
+        .Lower => "LOWER"
+        .RaiseFast => "FAST RAISE"
+        .LowerFast => "FAST LOWER"
+        .Dock => "DOCK"
+    }
+}
+
+pub fn queue_label(sh: Ship) -> str {
+    let out = ""
+    for i in 0..sh.queue.len() {
+        if i > 0u64 { out.push(" > ") }
+        out.push(command_label(sh.queue[i]))
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -749,11 +1325,41 @@ pub fn ship_screen_point(g: MapGeom, sa: f32, sh: Ship) -> ui.canvas.Pt {
     map_xy(g, ship_orbit_radius(sh), wrap_angle(sa + sh.phase))
 }
 
+pub fn transfer_map_point(
+    g: MapGeom, from: Orbit, to: Orbit, angle0: f32, u: f32, fast: bool,
+) -> ui.canvas.Pt {
+    let (px, py) = transfer_local_xy(from, to, angle0, u, fast)
+    ui.canvas.Pt.new(g.cx + px * g.scale, g.cy - py * g.scale)
+}
+
 pub fn transfer_trail_point(g: MapGeom, sh: Ship, u: f32) -> ui.canvas.Pt {
-    let x = std.f32.clamp(u, 0.0, 1.0)
-    let angle = sh.transfer_angle0 + STATION_RATE * sh.transfer_dur * x +
-        transfer_phase_delta(sh.transfer_from, sh.transfer_to, sh.transfer_dur, x)
-    map_xy(g, transfer_radius_at(sh.transfer_from, sh.transfer_to, x), angle)
+    let (from, to, fast) = if sh.mode == .Departing {
+        (Orbit.Station, Orbit.High, false)
+    } else {
+        (sh.transfer_from, sh.transfer_to, sh.transfer_fast)
+    }
+    transfer_map_point(g, from, to, sh.transfer_angle0, u, fast)
+}
+
+pub fn preview_transfer_point(
+    g: MapGeom, angle0: f32, from: Orbit, to: Orbit, u: f32, fast: bool,
+) -> ui.canvas.Pt {
+    transfer_map_point(g, from, to, angle0, u, fast)
+}
+
+/// Point on a planet-focused ellipse with periapsis `r_min`, apoapsis `r_max`,
+/// major axis pointing along `axis` and eccentric anomaly `theta`.
+pub fn ellipse_point(g: MapGeom, r_min: f32, r_max: f32, axis: f32, theta: f32) -> ui.canvas.Pt {
+    let a = (r_min + r_max) * 0.5
+    let offset = (r_max - r_min) * 0.5
+    let b = std.f32.sqrt(std.f32.max(0.0, r_min * r_max))
+    let lx = offset + a * std.f32.cos(theta)
+    let ly = b * std.f32.sin(theta)
+    let ca = std.f32.cos(axis)
+    let sn = std.f32.sin(axis)
+    let px = lx * ca - ly * sn
+    let py = lx * sn + ly * ca
+    ui.canvas.Pt.new(g.cx + px * g.scale, g.cy - py * g.scale)
 }
 
 pub fn pick_ship(s: State, x: f32, y: f32) -> u64 {
@@ -798,6 +1404,120 @@ fn paint_planet(cx: f32, cy: f32, r: f32, mut c: ui.canvas.Ctx) {
         width: 1.5, ink: ui.Color.srgb(111u8, 201u8, 170u8, 0.36), caps: ui.CAP_DASH, dash_period: 5.0, dash_duty: 0.45,
     }
     c.arc(ui.canvas.Pt.new(cx, cy), r + 4.0, -PI * 0.85, PI * 0.15, atmo)
+}
+
+fn route_color(o: Orbit) -> ui.Color {
+    match o {
+        .Low => ui.Color.srgb(232u8, 178u8, 84u8, 0.36),
+        .Station => ui.Color.srgb(111u8, 201u8, 170u8, 0.36),
+        .High => ui.Color.srgb(232u8, 220u8, 184u8, 0.30),
+    }
+}
+
+fn arrival_color(o: Orbit) -> ui.Color {
+    match o {
+        .Low => ui.Color.srgb(232u8, 178u8, 84u8, 0.86),
+        .Station => ui.Color.srgb(111u8, 201u8, 170u8, 0.86),
+        .High => ui.Color.srgb(232u8, 220u8, 184u8, 0.82),
+    }
+}
+
+fn paint_arrival_marker(p: ui.canvas.Pt, ink: ui.Color, mut c: ui.canvas.Ctx) {
+    let r = 4.0
+    let top = ui.canvas.Pt.new(p.x, p.y - r)
+    let right = ui.canvas.Pt.new(p.x + r, p.y)
+    let bottom = ui.canvas.Pt.new(p.x, p.y + r)
+    let left = ui.canvas.Pt.new(p.x - r, p.y)
+    let st = ui.canvas.StrokeStyle { width: 1.2, ink, caps: ui.CAP_ROUND }
+    c.line(top, right, st)
+    c.line(right, bottom, st)
+    c.line(bottom, left, st)
+    c.line(left, top, st)
+}
+
+fn paint_preview_route(
+    g: MapGeom, angle0: f32, from: Orbit, to: Orbit, target: Orbit, fast: bool, mut c: ui.canvas.Ctx,
+) {
+    let segs = 6u64
+    let st = ui.canvas.StrokeStyle {
+        width: 1.3, ink: route_color(target), caps: ui.CAP_DASH, dash_period: 5.0, dash_duty: 0.42,
+    }
+    let start = preview_transfer_point(g, angle0, from, to, 0.0, fast)
+    let prev = start
+    for k in 1..=segs {
+        let u = k.to_f32() / segs.to_f32()
+        let p = preview_transfer_point(g, angle0, from, to, u, fast)
+        c.line(prev, p, st)
+        prev = p
+    }
+    paint_arrival_marker(preview_transfer_point(g, angle0, from, to, 1.0, fast), arrival_color(target), mut c)
+}
+
+fn paint_active_route(g: MapGeom, sh: Ship, mut c: ui.canvas.Ctx) {
+    let segs = 6u64
+    let target = sh.transfer_to
+    let st = ui.canvas.StrokeStyle {
+        width: 1.3, ink: route_color(target), caps: ui.CAP_DASH, dash_period: 5.0, dash_duty: 0.42,
+    }
+    let t0 = std.f32.clamp(sh.transfer_t, 0.0, 1.0)
+    let prev = transfer_trail_point(g, sh, t0)
+    for k in 1..=segs {
+        let u = t0 + (1.0 - t0) * k.to_f32() / segs.to_f32()
+        let p = transfer_trail_point(g, sh, u)
+        c.line(prev, p, st)
+        prev = p
+    }
+    paint_arrival_marker(transfer_trail_point(g, sh, 1.0), arrival_color(target), mut c)
+}
+
+fn paint_orbit_outline(s: State, i: u64, g: MapGeom, sa: f32, mut c: ui.canvas.Ctx) {
+    let sh = s.ships[i]
+    let outline = ui.canvas.StrokeStyle {
+        width: 1.2, ink: ui.Color.srgb(232u8, 220u8, 184u8, 0.22), caps: 0u32,
+    }
+    let center = ui.canvas.Pt.new(g.cx, g.cy)
+    if sh.mode == .Transfer || sh.mode == .Departing {
+        let (from, to, fast) = if sh.mode == .Departing {
+            (Orbit.Station, Orbit.High, false)
+        } else {
+            (sh.transfer_from, sh.transfer_to, sh.transfer_fast)
+        }
+        let r_min = transfer_periapsis(from, to, fast)
+        let r_max = transfer_apoapsis(from, to, fast)
+        let outward = orbit_radius(to) > orbit_radius(from)
+        let axis = if outward { wrap_angle(sh.transfer_angle0 + PI) } else { sh.transfer_angle0 }
+        let segs = 24u64
+        let prev = ellipse_point(g, r_min, r_max, axis, 0.0)
+        for k in 1..=segs {
+            let theta = TAU * k.to_f32() / segs.to_f32()
+            let p = ellipse_point(g, r_min, r_max, axis, theta)
+            c.line(prev, p, outline)
+            prev = p
+        }
+    } else {
+        let o = if sh.mode == .Docked { Orbit.Station } else { sh.orbit }
+        c.arc(center, orbit_radius(o) * g.scale, 0.0, TAU, outline)
+    }
+}
+
+fn paint_selected_routes(s: State, i: u64, g: MapGeom, sa: f32, mut c: ui.canvas.Ctx) {
+    let sh = s.ships[i]
+    if sh.mode == .Holding {
+        let angle0 = wrap_angle(sa + sh.phase)
+        if raise_target(sh.orbit) is .Some(to) {
+            paint_preview_route(g, angle0, sh.orbit, to, to, sh.fast_burn, mut c)
+        }
+        if lower_target(sh.orbit) is .Some(to) {
+            paint_preview_route(g, angle0, sh.orbit, to, to, sh.fast_burn, mut c)
+        }
+    } else if sh.mode == .Approaching {
+        let launch_angle = wrap_angle(
+            sa + sh.phase + circular_abs_rate(sh.orbit) * std.f32.max(0.0, sh.approach_wait)
+        )
+        paint_preview_route(g, launch_angle, sh.orbit, .Station, .Station, sh.approach_fast, mut c)
+    } else if sh.mode == .Transfer || sh.mode == .Departing {
+        paint_active_route(g, sh, mut c)
+    }
 }
 
 fn paint_ship_marker(p: ui.canvas.Pt, sh: Ship, selected: bool, mut c: ui.canvas.Ctx) {
@@ -926,6 +1646,11 @@ pub fn paint_map(s: State, view_w: f32, view_h: f32, mut c: ui.canvas.Ctx) {
                 }
             }
         }
+    }
+    let sel = selected_index(s)
+    if sel is .Some(sel_i) {
+        paint_orbit_outline(s, sel_i, g, sa, mut c)
+        paint_selected_routes(s, sel_i, g, sa, mut c)
     }
     for i in 0..s.ships.len() {
         let sh = s.ships[i]
@@ -1112,34 +1837,39 @@ fn draw_traffic_panel(s: State, mut v: ui.View<Msg>) {
     let hdr = v.style(ui.Style { font: mono(10.0), color: .Some(col_dim()), ..base_style() })
     let row = v.style(ui.Style {
         bg: .Some(col_panel_hi()), hover_bg: .Some(ui.Color.srgb(31u8, 52u8, 43u8, 1.0)),
-        pad: ui.Insets.xy(7.0, 3.0),
-        color: .Some(col_cream()), font: mono(12.0), corners: .Sharp,
+        pad: ui.Insets.xy(7.0, 2.0),
+        color: .Some(col_cream()), font: mono(11.0), corners: .Sharp,
     })
     let row_sel = v.style(ui.Style {
-        bg: .Some(col_amber()), hover_bg: .Some(col_cream()), pad: ui.Insets.xy(7.0, 3.0),
-        color: .Some(col_bg()), font: mono(12.0), corners: .Sharp,
+        bg: .Some(col_amber()), hover_bg: .Some(col_cream()), pad: ui.Insets.xy(7.0, 2.0),
+        color: .Some(col_bg()), font: mono(11.0), corners: .Sharp,
     })
-    let row_hi = v.style(ui.Style { font: mono(12.0), color: .Some(col_cream()), ..base_style() })
-    let row_hi_sel = v.style(ui.Style { font: mono(12.0), color: .Some(col_bg()), ..base_style() })
+    let row_hi = v.style(ui.Style { font: mono(11.0), color: .Some(col_cream()), ..base_style() })
+    let row_hi_sel = v.style(ui.Style { font: mono(11.0), color: .Some(col_bg()), ..base_style() })
     let empty = v.style(ui.Style { font: mono(11.0), color: .Some(col_dim()), ..base_style() })
-    v.col("traffic", ui.Box { w: .Fill, h: .Fixed(244.0), gap: 3.0, style: panel }) { mut v =>
+    let listed = active_ship_count(s)
+    v.col("traffic", ui.Box { w: .Fill, h: .Fixed(310.0), gap: 2.0, style: panel }) { mut v =>
         v.row("traffic-head", ui.Box { w: .Fill, h: .Fixed(15.0), align: .Center, justify: .SpaceBetween }) { mut v =>
             v.text("th", "TRAFFIC STRIPS", head)
-            v.text("tn", "${s.ships.len()} IN HAND", hdr)
+            v.text("tn", "$listed IN HAND", hdr)
         }
         v.text("cols", row_header(), hdr)
-        if s.ships.len() == 0u64 {
+        if listed == 0u64 {
             v.text("empty", "NO CONTACTS IN THE SECTOR.", empty)
         }
+        let row_i = 0u64
         for i in 0..s.ships.len() {
-            let id = s.ships[i].id
-            let selected = id == s.selected
-            let line = ship_row(s.ships[i])
-            let box_style = if selected { row_sel } else { row }
-            let text_style = if selected { row_hi_sel } else { row_hi }
-            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(25.0), align: .Center, style: box_style }) { mut v =>
-                v.on_click(.Select { id })
-                v.text("strip", line, text_style)
+            if s.ships[i].mode != .Docked {
+                let id = s.ships[i].id
+                let selected = id == s.selected
+                let line = ship_row(s.ships[i])
+                let box_style = if selected { row_sel } else { row }
+                let text_style = if selected { row_hi_sel } else { row_hi }
+                v.row_ix(row_i, ui.Box { w: .Fill, h: .Fixed(19.0), align: .Center, style: box_style }) { mut v =>
+                    v.on_click(.Select { id })
+                    v.text("strip", line, text_style)
+                }
+                row_i += 1u64
             }
         }
     }
@@ -1158,8 +1888,23 @@ fn draw_selected(s: State, mut v: ui.View<Msg>) {
     let line = v.style(ui.Style { font: mono(12.0), color: .Some(col_cream()), ..base_style() })
     let dim = v.style(ui.Style { font: mono(11.0), color: .Some(col_dim()), ..base_style() })
     let btn = v.style(button_style())
+    let btn_on = v.style(ui.Style {
+        bg: .Some(col_amber()),
+        hover_bg: .Some(col_cream()),
+        pressed_bg: .Some(col_cream()),
+        border_w: 1.0,
+        border: .Some(col_amber()),
+        hover_border: .Some(col_cream()),
+        pressed_border: .Some(col_cream()),
+        color: .Some(col_bg()),
+        pressed_color: .Some(col_bg()),
+        pad: ui.Insets.xy(11.0, 6.0),
+        font: mono(12.0),
+        corners: .Sharp,
+    })
     let danger = v.style(danger_button_style())
-    v.col("selected", ui.Box { w: .Fill, h: .Fixed(230.0), gap: 3.0, style: panel }) { mut v =>
+    let queue_st = v.style(ui.Style { font: mono(11.0), color: .Some(col_amber()), ..base_style() })
+    v.col("selected", ui.Box { w: .Fill, h: .Fixed(200.0), gap: 3.0, style: panel }) { mut v =>
         v.text("sh", "CONTACT STRIP", head)
         let idx = selected_index(s)
         if idx is .Some(i) {
@@ -1167,13 +1912,15 @@ fn draw_selected(s: State, mut v: ui.View<Msg>) {
             let kind_s = if sh.kind == .Surface { "SURFACE LIFT" } else { "INSERTION BURN" }
             let orbit_s = match sh.mode {
                 .Holding => orbit_name(sh.orbit).clone()
+                .Approaching => "${orbit_name(sh.orbit)} > APPROACH"
                 .Transfer => "TRANSFER > ${orbit_name(sh.transfer_to)}"
                 .Docked => "STATION / PORT ${if sh.port == 1u8 { "A" } else { "B" }}"
                 .Departing => "OUTBOUND > HIGH"
             }
             let mode_s = match sh.mode {
                 .Holding => "HOLDING"
-                .Transfer => "TRANSFER"
+                .Approaching => if sh.approach_fast { "FAST APPROACH" } else { "APPROACH" }
+                .Transfer => if sh.transfer_fast { "FAST TRANSFER" } else { "TRANSFER" }
                 .Docked => "BERTHED"
                 .Departing => "DEPARTING"
             }
@@ -1190,6 +1937,8 @@ fn draw_selected(s: State, mut v: ui.View<Msg>) {
             v.text("dv", "RELdV   ${fmt_mps(dv)} m/s", line)
             let phase_s = if sh.mode == .Docked {
                 "ON PORT"
+            } else if sh.mode == .Approaching {
+                "ALIGNING  ${std.f32.max(0.0, sh.approach_wait).to_i64()}s"
             } else if sh.mode == .Holding && sh.orbit == .Station {
                 let deg = (std.f32.abs(wrap_angle(sh.phase)) * 57.2958).to_i64()
                 if std.f32.abs(wrap_angle(sh.phase)) <= DOCK_WINDOW { "IN CAPTURE WINDOW  ($deg deg)" } else { "OFF PORT  ($deg deg)" }
@@ -1201,14 +1950,27 @@ fn draw_selected(s: State, mut v: ui.View<Msg>) {
                 "DRIFT ${orbit_drift_label(sh.orbit)}"
             }
             v.text("phase", "PHASE   $phase_s", line)
-            let raise_cost = if can_raise(s, i) { transfer_cost(sh.orbit, raise_target(sh.orbit) ?? Orbit.Station).to_i64() } else { 0i64 }
-            let lower_cost = if can_lower(s, i) { transfer_cost(sh.orbit, lower_target(sh.orbit) ?? Orbit.Station).to_i64() } else { 0i64 }
-            v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                if can_raise(s, i) { v.button_styled("raise", "RAISE -$raise_cost", btn, .Raise) }
-                if can_lower(s, i) { v.button_styled("lower", "LOWER -$lower_cost", btn, .Lower) }
-                if can_dock(s, i) { v.button_styled("dock", "DOCK -1", btn, .Dock) }
+            let q_s = queue_label(sh)
+            if q_s.len() > 0u64 { v.text("queue", "QUEUE   $q_s", queue_st) }
+            let raise_cost = if can_plan_raise(s, i) { plan_raise_cost(s, i) } else { 0i64 }
+            let lower_cost = if can_plan_lower(s, i) { plan_lower_cost(s, i) } else { 0i64 }
+            let approach_cost = if can_approach(s, i) { burn_cost(sh.orbit, .Station, sh.fast_burn).to_i64() } else { 0i64 }
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                if can_plan_raise(s, i) { v.button_styled("raise", "RAISE -$raise_cost", btn, .Raise) }
+                if can_plan_lower(s, i) { v.button_styled("lower", "LOWER -$lower_cost", btn, .Lower) }
+                if can_toggle_fast(s, i) {
+                    if sh.fast_burn {
+                        v.button_styled("fast", "FAST", btn_on, .ToggleFast)
+                    } else {
+                        v.button_styled("fast", "FAST", btn, .ToggleFast)
+                    }
+                }
+                if can_approach(s, i) { v.button_styled("approach", "BEGIN APPROACH -$approach_cost", btn, .Approach) }
+                if can_cancel_approach(s, i) { v.button_styled("cancel", "CANCEL APPROACH", btn, .CancelApproach) }
+                if can_plan_dock(s, i) { v.button_styled("dock", "DOCK -1", btn, .Dock) }
                 if can_undock(s, i) { v.button_styled("undock", "UNDOCK -1", btn, .Undock) }
                 if can_scrub(s, i) { v.button_styled("scrub", "SCRUB", danger, .Scrub) }
+                if q_s.len() > 0u64 { v.button_styled("clear", "CLEAR", btn, .ClearQueue) }
             }
         } else {
             v.text("none", "NO CONTACT SELECTED.", dim)
@@ -1227,7 +1989,7 @@ fn draw_log(s: State, mut v: ui.View<Msg>) {
     let head = v.style(ui.Style { font: mono(11.0), color: .Some(col_mint()), ..base_style() })
     let newest = v.style(ui.Style { font: mono(11.0), color: .Some(col_cream()), ..base_style() })
     let old = v.style(ui.Style { font: mono(11.0), color: .Some(col_dim()), ..base_style() })
-    v.col("log", ui.Box { w: .Fill, h: .Fixed(136.0), gap: 2.0, style: panel }) { mut v =>
+    v.col("log", ui.Box { w: .Fill, h: .Fixed(110.0), gap: 2.0, style: panel }) { mut v =>
         v.text("log-head", "EVENT TAPE", head)
         let n = s.log.len()
         if n > 0u64 { v.text("log0", s.log[n - 1u64], newest) }
@@ -1250,7 +2012,7 @@ fn draw_side(s: State, mut v: ui.View<Msg>) {
     v.col("side", ui.Box { w: .Fixed(386.0), h: .Fixed(700.0), gap: 7.0, style: stat_wrap }) { mut v =>
         v.row("stats", ui.Box { w: .Fill, h: .Fixed(52.0), gap: 7.0 }) { mut v =>
             v.col("stat-a", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: stat_panel }) { mut v =>
-                stat_col("CONTACTS", "${s.ships.len()}/${MAX_SHIPS}", mut v)
+                stat_col("CONTACTS", "${active_ship_count(s)}/${MAX_SHIPS}", mut v)
             }
             v.col("stat-b", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: stat_panel }) { mut v =>
                 stat_col("PORTS", "${port_count(s)}/${MAX_PORTS}", mut v)
